@@ -68,6 +68,10 @@
     absences: [],
     attendanceSeq: 0,
     attendanceLoaded: false,
+    todaySummary: null,
+    reviewBusy: false,
+    reviewError: "",
+    teamsTarget: null,
     seatSeq: 0,
     seatReady: false,
     seatLoadError: "",
@@ -94,6 +98,17 @@
     envBanner: document.getElementById("envBanner"),
     viewSwitch: document.getElementById("viewSwitch"),
     roleBadge: document.getElementById("roleBadge"),
+    attendanceReview: document.getElementById("attendanceReview"),
+    reviewPeriods: document.getElementById("reviewPeriods"),
+    reviewCurrent: document.getElementById("reviewCurrent"),
+    btnReviewConfirm: document.getElementById("btnReviewConfirm"),
+    reviewOnlyPending: document.getElementById("reviewOnlyPending"),
+    teamsTargetLink: document.getElementById("teamsTargetLink"),
+    teamsTargetHint: document.getElementById("teamsTargetHint"),
+    teamsTargetForm: document.getElementById("teamsTargetForm"),
+    teamsTargetInput: document.getElementById("teamsTargetInput"),
+    btnSaveTeamsTarget: document.getElementById("btnSaveTeamsTarget"),
+    teamsTargetNotice: document.getElementById("teamsTargetNotice"),
     btnLogout: document.getElementById("btnLogout"),
     roleDialog: document.getElementById("roleDialog"),
     roleForm: document.getElementById("roleForm"),
@@ -220,7 +235,9 @@
     return classKey() + "/" + state.schoolDay + "/" + state.period;
   }
 
-  function clearCurrentAbsences() {
+  function clearCurrentAbsences(resetSummary = true) {
+    if(resetSummary) state.todaySummary=null;
+    state.reviewError="";
     state.attendanceSeq++;
     state.absences = [];
     state.attendanceLoaded = false;
@@ -233,7 +250,7 @@
     const key = contextKey();
     const qp = classQuery() + "&period=" + state.period;
     try {
-      const { date, absences } = await callApi("absence?" + qp);
+      const { date, absences, summary } = await callApi("absence?" + qp);
       if (isEditor() || seq !== state.attendanceSeq || key !== contextKey()) return;
       if (state.schoolDay !== date) {
         const school = schoolDate(new Date(date + "T03:00:00Z"));
@@ -245,7 +262,9 @@
         await syncAttendance();
         return;
       }
-      const change = !state.attendanceLoaded || JSON.stringify(absences) !== JSON.stringify(state.absences);
+      const change = !state.attendanceLoaded || JSON.stringify(absences) !== JSON.stringify(state.absences) ||
+        JSON.stringify(summary) !== JSON.stringify(state.todaySummary);
+      state.todaySummary = Array.isArray(summary) ? summary : null;
       state.absences = absences;
       state.attendanceLoaded = true;
       el.backendStatus.textContent = state.seatLoadError;
@@ -301,6 +320,152 @@
     const button = [...el.seatingGrid.querySelectorAll(".absence-toggle")]
       .find(b => b.dataset.studentId === studentId);
     button?.focus({ preventScroll: true });
+  }
+
+  function selectedReview() {
+    return state.todaySummary?.find(row => row.period === state.period) || null;
+  }
+
+  function choosePeriod(value) {
+    const period = clampInt(value, 1, 7, 1);
+    const rolled = refreshSchoolDay();
+    state.period = period;
+    storage.setItem("period-" + state.schoolDay, String(period));
+    clearCurrentAbsences(rolled);
+    renderTop();
+    if (!isEditor()) {
+      renderSeating();
+      void syncAttendance();
+    }
+  }
+
+  function renderReview() {
+    const selected = selectedReview();
+    const ready = state.attendanceLoaded && !!selected;
+    const confirmed = ready && !!selected.confirmedAt;
+    el.reviewCurrent.textContent = state.reviewError || (!ready
+      ? "現在の校時の状態を取得しています。"
+      : state.period + "時間目：" + (confirmed
+        ? "確認済み・欠席 " + selected.count + "人"
+        : "未確認" + (selected.count > 0 ? "（欠席 " + selected.count + "人入力済み）" : "")));
+    el.btnReviewConfirm.disabled = !ready || state.reviewBusy || state.checkingAbsence;
+    el.btnReviewConfirm.classList.toggle("outline", confirmed);
+    el.btnReviewConfirm.classList.toggle("blue", !confirmed);
+    el.btnReviewConfirm.textContent = state.reviewBusy
+      ? "保存中…"
+      : confirmed ? "確認を取り消す" : "この校時を確認済みに";
+
+    const onlyPending = el.reviewOnlyPending.checked;
+    const rows = (state.todaySummary || []).filter(row => !onlyPending || !row.confirmedAt);
+    const oldFocus = document.activeElement?.dataset.reviewPeriod;
+    el.reviewPeriods.replaceChildren();
+    if (state.todaySummary && !rows.length) {
+      const empty = document.createElement("p");
+      empty.className = "review-none";
+      empty.textContent = "未確認の校時はありません。";
+      el.reviewPeriods.appendChild(empty);
+    }
+    for (const row of rows) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "review-chip";
+      chip.dataset.reviewPeriod = String(row.period);
+      chip.classList.toggle("reviewed", !!row.confirmedAt);
+      chip.setAttribute("aria-pressed", String(state.period === row.period));
+      const text = document.createElement("b");
+      text.textContent = row.period + "時間目";
+      const mark = document.createElement("span");
+      mark.textContent = row.confirmedAt ? "欠席 " + row.count + "人" : "未確認";
+      chip.setAttribute("aria-label", text.textContent + " " + (row.confirmedAt ? "確認済み " : "") + mark.textContent);
+      chip.append(text, mark);
+      chip.addEventListener("click", () => choosePeriod(row.period));
+      el.reviewPeriods.appendChild(chip);
+      if (chip.dataset.reviewPeriod === oldFocus) chip.focus({preventScroll:true});
+    }
+  }
+
+  async function toggleReview() {
+    const selected = selectedReview();
+    if(isEditor() || !selected || !state.attendanceLoaded || state.reviewBusy || state.checkingAbsence) return;
+    if(refreshSchoolDay()) {
+      clearCurrentAbsences();
+      renderTop();
+      renderSeating();
+      void syncAttendance();
+      return;
+    }
+    const key=contextKey(), confirmed=!selected.confirmedAt;
+    state.attendanceSeq++;
+    state.reviewBusy=true;
+    state.reviewError="";
+    renderReview();
+    try {
+      const {confirmedAt}=await callApi("attendance-check", {method:"PUT",body:{
+        grade:state.selectedGrade,group:state.selectedClass,period:state.period,date:state.schoolDay,confirmed,
+      }});
+      if(!isEditor() && key===contextKey()) state.todaySummary=state.todaySummary.map(row=>row.period===state.period?{...row,confirmedAt}:row);
+    } catch(err) {
+      if(!isEditor() && key===contextKey()) state.reviewError=err.message;
+    } finally {
+      state.reviewBusy=false;
+      if(!isEditor()) {
+        renderReview();
+        void syncAttendance();
+      }
+    }
+  }
+
+  function teamsDestination() {
+    return state.teamsTarget || "https://teams.microsoft.com/";
+  }
+
+  function renderTeamsDestination() {
+    el.teamsTargetLink.href = teamsDestination();
+    el.teamsTargetLink.textContent = state.teamsTarget ? "指定のチャネルを開く" : "Teamsを開く";
+    el.teamsTargetHint.classList.toggle("hidden", !!state.teamsTarget);
+    if (document.activeElement !== el.teamsTargetInput) el.teamsTargetInput.value = state.teamsTarget || "";
+  }
+
+  async function syncTeamsDestination() {
+    try {
+      const {url}=await callApi("teams-target");
+      state.teamsTarget=url;
+      renderTeamsDestination();
+    } catch {
+      // Keep the last verified destination, or the Teams start page on first load.
+      renderTeamsDestination();
+    }
+  }
+
+  async function saveTeamsDestination(event) {
+    event.preventDefault();
+    if (!isEditor() || state.role !== "admin" || el.btnSaveTeamsTarget.disabled) return;
+    el.btnSaveTeamsTarget.disabled = true;
+    el.teamsTargetNotice.textContent = "";
+    try {
+      const {url}=await callApi("teams-target", {method:"PUT",body:{url:el.teamsTargetInput.value}});
+      state.teamsTarget=url;
+      renderTeamsDestination();
+      el.teamsTargetNotice.textContent = "チャネルへのリンクを保存しました。";
+    } catch(err) {
+      if(err.status===401) onSessionExpired();
+      el.teamsTargetNotice.textContent=err.message;
+    } finally {
+      el.btnSaveTeamsTarget.disabled=false;
+    }
+  }
+
+  function launchTeams() {
+    const tab = window.open("about:blank", "_blank");
+    if (!tab) return false;
+    try {
+      tab.opener = null;
+      tab.location.replace(teamsDestination());
+      return true;
+    } catch {
+      tab.close();
+      return false;
+    }
   }
 
   async function openEditor() {
@@ -531,7 +696,7 @@
   }
 
   async function toggleAbsence(st) {
-    if (isEditor() || !state.seatReady || !state.attendanceLoaded || state.checkingAbsence) return;
+    if (isEditor() || !state.seatReady || !state.attendanceLoaded || state.checkingAbsence || state.reviewBusy) return;
     const code = studentCode(st);
     if (code === "番号未設定") return;
     if (refreshSchoolDay()) {
@@ -556,7 +721,12 @@
         state.absences = wasAbsent
           ? state.absences.filter(item => item.code !== code)
           : [...state.absences.filter(item => item.code !== code),{code,name:st.name}].sort((a,b)=>a.code.localeCompare(b.code));
-        el.absenceNotice.textContent = st.name + (wasAbsent ? " の欠席を取り消しました。" : " を欠席にしました。");
+        const hadReview = !!selectedReview()?.confirmedAt;
+        state.reviewError = "";
+        if(state.todaySummary) state.todaySummary=state.todaySummary.map(row=>row.period===state.period
+          ? {...row,count:state.absences.length,confirmedAt:null} : row);
+        el.absenceNotice.textContent = st.name + (wasAbsent ? " の欠席を取り消しました。" : " を欠席にしました。") +
+          (hadReview ? " 内容が変わったので、もう一度確認してください。" : "");
       }
     } catch (err) {
       if (!isEditor() && key === contextKey()) el.absenceNotice.textContent = err.message;
@@ -590,6 +760,7 @@
     }
     el.absenceCopyText.value = absences.length ? buildAbsenceText(absences) : "";
     el.absenceCopyText.classList.add("hidden");
+    renderReview();
   }
 
   async function copyAbsences() {
@@ -598,24 +769,29 @@
     const absences = listedAbsences();
     if (!absences.length) return;
     const value = buildAbsenceText(absences);
+    let copied=false;
     try {
       await navigator.clipboard.writeText(value);
-      el.absenceNotice.textContent = "コピーしました。Teamsにそのまま貼り付けられます。";
+      copied=true;
     } catch {
       el.absenceCopyText.value = value;
       el.absenceCopyText.classList.remove("hidden");
       el.absenceCopyText.focus();
       el.absenceCopyText.select();
-      try {
-        if (document.execCommand("copy")) {
-          el.absenceCopyText.classList.add("hidden");
-          el.btnCopyAbsences.focus();
-          el.absenceNotice.textContent = "コピーしました。Teamsにそのまま貼り付けられます。";
-          return;
-        }
-      } catch {}
-      el.absenceNotice.textContent = "直接コピーできなかったので、選択された文章を Ctrl+C または長押しでコピーしてください。";
+      try { copied=document.execCommand("copy"); } catch {}
+      if(copied) {
+        el.absenceCopyText.classList.add("hidden");
+        el.btnCopyAbsences.focus();
+      }
     }
+    if(!copied) {
+      el.absenceNotice.textContent = "直接コピーできなかったので、選択した文章を Ctrl+C または長押しでコピーしてから「Teamsを開く」を押してください。";
+      return;
+    }
+    const opened=launchTeams();
+    el.absenceNotice.textContent=opened
+      ? "コピーしました。Teamsの投稿欄に貼り付けてください。"
+      : "コピーしました。別タブが開かなかった場合は、上のTeamsリンクを押してください。";
   }
 
   function makeSampleStudents(key, grade, classNum) {
@@ -1250,6 +1426,7 @@
     el.btnSharedDesk.textContent = state.deskAbove ? "教卓を下に" : "教卓を上に";
     el.btnSharedDesk.setAttribute("aria-pressed", String(state.deskAbove));
     el.absenceArchive.classList.toggle("hidden", !editing || state.role !== "admin");
+    el.attendanceReview.classList.toggle("hidden", editing);
     el.archiveFrom.max = state.schoolDay;
     el.archiveTo.max = state.schoolDay;
     if (!el.archiveFrom.value) el.archiveFrom.value = state.schoolDay;
@@ -1268,7 +1445,7 @@
     el.absencePanel.classList.toggle("hidden", editing);
     el.publishedNote.textContent = editing
       ? "学生管理：座席や名簿の編集は、確定後に共用画面へ反映されます"
-      : "共用画面：席は確定済み。変更できるのは欠席だけです";
+      : "共用画面：席は変更できません。欠席の登録と確認ができます";
     if (editing && !state.confirmingSeats) el.confirmStatus.textContent = draftChanged()
       ? "未確定の変更があります"
       : state.published.sample ? "仮の座席表で試せます" : "確定済み";
@@ -1366,7 +1543,7 @@
           button.textContent = absent ? "取消" : "欠席";
           button.setAttribute("aria-pressed", String(absent));
           button.setAttribute("aria-label", st.name + (absent ? "の欠席を取り消す" : "を欠席にする"));
-          button.disabled = gradeID === "番号未設定" || !state.seatReady || !state.attendanceLoaded || state.checkingAbsence;
+          button.disabled = gradeID === "番号未設定" || !state.seatReady || !state.attendanceLoaded || state.checkingAbsence || state.reviewBusy;
           button.addEventListener("click", () => toggleAbsence(st));
           card.appendChild(button);
         }
@@ -1591,18 +1768,10 @@
   });
   el.btnConfirmSeats.addEventListener("click", confirmSeats);
   el.btnCopyAbsences.addEventListener("click", copyAbsences);
-  el.lessonPeriod.addEventListener("change", () => {
-    const period = clampInt(el.lessonPeriod.value, 1, 7, 1);
-    refreshSchoolDay();
-    state.period = period;
-    storage.setItem(`period-${state.schoolDay}`, String(state.period));
-    clearCurrentAbsences();
-    renderTop();
-    if (!isEditor()) {
-      renderSeating();
-      void syncAttendance();
-    }
-  });
+  el.lessonPeriod.addEventListener("change", () => choosePeriod(el.lessonPeriod.value));
+  el.btnReviewConfirm.addEventListener("click", toggleReview);
+  el.reviewOnlyPending.addEventListener("change", renderReview);
+  el.teamsTargetForm.addEventListener("submit", saveTeamsDestination);
 
   el.btnAutoArrange.addEventListener("click", autoArrange);
 
@@ -1712,10 +1881,12 @@
     if (document.visibilityState === "visible") checkDateRollover();
   });
   refreshViews();
+  void syncTeamsDestination();
   window.setInterval(() => {
-    if (!document.hidden && !isEditor() && !state.checkingAbsence) refreshViews();
+    if (!document.hidden && !isEditor() && !state.checkingAbsence && !state.reviewBusy) refreshViews();
   }, 15000);
   window.addEventListener("focus", () => {
-    if (!isEditor() && !state.checkingAbsence) refreshViews();
+    if (!isEditor() && !state.checkingAbsence && !state.reviewBusy) refreshViews();
+    void syncTeamsDestination();
   });
 })();
