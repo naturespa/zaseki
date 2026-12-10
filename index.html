@@ -3,17 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>座席表管理（Teams向け）</title>
-  <link rel="stylesheet" href="./style.css">
-  <script src="./app.js" defer></script>
+  <title>座席表・欠席連絡｜公開デモ</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <link rel="stylesheet" href="./style.css?v=20261210-p1">
+  <script src="./demo-service.js?v=20261210-p1" defer></script>
+  <script src="./app.js?v=20261210-p1" defer></script>
 </head>
 
-<body>
+<body data-mode="shared">
   <div class="app">
     <header class="topbar">
       <div class="topbar-inner">
         <div>
-          <h1>明石南高校　オンライン座席表管理システム</h1>
+          <h1>明石南高校　座席表・欠席連絡</h1>
+          <p class="preview-note">公開デモ｜仮名でお試しください。入力はこのブラウザー内にだけ保存され、学校には共有されません。</p>
         </div>
         <div id="envBanner" class="env-banner hidden"></div>
       </div>
@@ -31,15 +35,56 @@
         <div class="main-inner">
           <div class="card controls-card">
             <div class="controls-header">
-              <h2 id="classTitle">-</h2>
-              <div class="view-switch">
-                <button id="btnViewSeating" class="btn blue" type="button">🪑 座席表</button>
-                <button id="btnViewStudents" class="btn gray" type="button">👥 学生管理</button>
+              <div>
+                <h2 id="classTitle">-</h2>
+                <div class="view-description">
+                  <span id="publishedNote">共用画面：座席の変更はできません</span>
+                </div>
+              </div>
+              <div id="viewSwitch" class="view-switch" role="group" aria-label="公開デモの画面切り替え">
+                <button id="btnViewSeating" class="btn blue" type="button">共用画面</button>
+                <button id="btnViewStudents" class="btn gray" type="button">学生管理（デモ）</button>
               </div>
             </div>
 
-            <!-- Seating controls -->
-            <div id="controlsSeating" class="controls-row">
+            <div class="lesson-context">
+              <div class="lesson-date">
+                <span class="context-label">日付（日本時間・自動）</span>
+                <time id="lessonDate" datetime=""></time>
+              </div>
+              <label class="lesson-period" for="lessonPeriod">
+                <span class="context-label">校時</span>
+                <select id="lessonPeriod">
+                  <option value="1">1時間目</option>
+                  <option value="2">2時間目</option>
+                  <option value="3">3時間目</option>
+                  <option value="4">4時間目</option>
+                  <option value="5">5時間目</option>
+                  <option value="6">6時間目</option>
+                  <option value="7">7時間目</option>
+                </select>
+              </label>
+              <button id="btnSharedDesk" class="btn outline desk-toggle" type="button" aria-pressed="false">教卓を上に</button>
+              <p id="backendStatus" class="backend-status" role="status"></p>
+            </div>
+            <section id="attendanceReview" class="review-panel" aria-labelledby="reviewTitle">
+              <div class="review-top">
+                <div>
+                  <h3 id="reviewTitle">今日の確認状況</h3>
+                  <p id="reviewCurrent" role="status" aria-live="polite">読み込み中…</p>
+                </div>
+                <button id="btnReviewConfirm" class="btn blue" type="button" disabled>この校時を確認済みに</button>
+              </div>
+              <label class="review-filter"><input id="reviewOnlyPending" type="checkbox"> 未確認の校時だけ表示</label>
+              <div id="reviewPeriods" class="review-periods" aria-label="1〜7時間目の確認状況"></div>
+            </section>
+            <div id="editorStatus" class="editor-status hidden">
+              <span id="confirmStatus" role="status" aria-live="polite"></span>
+              <button id="btnConfirmSeats" class="btn blue" type="button">座席を確定</button>
+            </div>
+
+            <!-- Seating editor controls: only visible in student management -->
+            <div id="controlsSeating" class="controls-row hidden">
               <button id="btnAutoArrange" class="btn green" type="button">🔀 自動配置</button>
               <button id="btnClearAll" class="btn red" type="button">🧹 全クリア</button>
               <button id="btnSaveHistory" class="btn blue" type="button">💾 履歴保存</button>
@@ -65,19 +110,6 @@
             <div id="controlsStudents" class="controls-row hidden">
               <button id="btnAddStudent" class="btn blue" type="button">➕ 学生追加</button>
 
-              <label class="btn green" for="inputStudentsCsv" style="cursor:pointer;">
-                ⬆️ CSV入力
-              </label>
-              <input id="inputStudentsCsv" type="file" accept=".csv" class="hidden" />
-
-              <div class="field">
-                文字コード:
-                <select id="selectEncoding">
-                  <option value="UTF-8">UTF-8</option>
-                  <option value="Shift_JIS">Shift_JIS</option>
-                </select>
-              </div>
-
               <button id="btnExportCsvStudents" class="btn orange" type="button">⬇️ CSV出力</button>
             </div>
           </div>
@@ -88,16 +120,41 @@
               <div>
                 <div id="seatingCard" class="card seating-card">
                   <div class="teacher-desk">教卓</div>
-                  <div id="seatingGrid" class="seating-grid"></div>
+                  <div class="seating-scroll">
+                    <div id="seatingGrid" class="seating-grid"></div>
+                  </div>
                 </div>
               </div>
 
-              <div>
-                <div class="card unassigned-card">
+              <div class="side-column">
+                <section id="viewStudents" class="roster-panel hidden">
+            <div class="card students-card">
+              <div class="students-head">
+                <h3 id="studentsCount">生徒名入力（0名）</h3>
+                <div class="hint">
+                  編集した名前は「座席を確定」で共用画面に反映されます。
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">番号</th>
+                      <th scope="col">名前</th>
+                      <th scope="col">座席</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="studentsTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+                <div id="unassignedPanel" class="card unassigned-card hidden">
                   <div class="unassigned-head">
-                    <h3>未配置の学生</h3>
+                    <h3 id="unassignedTitle">未配置の生徒</h3>
                     <div class="hint">
-                      <div>✅ ドラッグが効かない環境でもOK：<b>クリック</b>で配置できます</div>
+                      <div>生徒と座席は、クリックでもドラッグでも操作できます。</div>
                       <div>・生徒をクリック → 座席をクリック（配置）</div>
                       <div>・座席の生徒をクリック → 別の座席をクリック（移動/交換）</div>
                     </div>
@@ -108,34 +165,29 @@
                   </div>
                   <div id="unassignedList" class="unassigned-list"></div>
                 </div>
+                <aside id="absencePanel" class="card absence-card" aria-label="欠席一覧">
+                  <div class="absence-top">
+                    <div>
+                      <h3>欠席一覧 <span id="absenceCount">0名</span></h3>
+                      <p id="absenceContext"></p>
+                    </div>
+                    <button id="btnCopyAbsences" class="btn blue" type="button" disabled>コピーしてTeamsを開く</button>
+                    <div class="teams-target">
+                      <strong>貼り付け先：学校指定の欠席連絡チャネル（校内版）</strong>
+                      <a id="teamsTargetLink" href="https://teams.microsoft.com/" target="_blank" rel="noopener noreferrer">Teamsを開く</a>
+                      <p id="teamsTargetHint">公開デモではTeamsの入口を開きます。投稿は行いません。</p>
+                    </div>
+                  </div>
+                  <p id="absenceEmpty" class="empty-note">欠席登録はありません。座席の「欠席」を押すと追加されます。</p>
+                  <ul id="absenceList" class="absence-list" aria-label="欠席した生徒"></ul>
+                  <textarea id="absenceCopyText" class="csv-textarea hidden" readonly aria-label="Teamsに貼り付ける欠席一覧" rows="4" spellcheck="false"></textarea>
+                  <p id="absenceNotice" class="absence-notice" role="status" aria-live="polite"></p>
+                </aside>
               </div>
             </div>
           </section>
 
-          <!-- Students view -->
-          <section id="viewStudents" class="hidden">
-            <div class="card students-card">
-              <div class="students-head">
-                <h3 id="studentsCount">学生一覧 (0名)</h3>
-                <div class="hint">
-                  CSVフォーマット: <strong>出席番号,名前</strong>（ヘッダー行あり） 例: <code>1,山田太郎</code>
-                </div>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th style="width:120px;">出席番号</th>
-                      <th>名前</th>
-                      <th style="width:160px;">座席位置</th>
-                      <th style="width:120px;">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody id="studentsTbody"></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
+
         </div>
       </main>
     </div>
