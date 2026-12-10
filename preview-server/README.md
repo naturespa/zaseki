@@ -5,5 +5,5 @@
 - 確定した座席・欠席記録はプレビューのサーバー側に保存します。未確定の編集内容と共用画面の教卓の向きはブラウザー内に保存されます。
 - 学生管理には一般教員または管理者のログインが必要です。期間指定の欠席CSVはサーバー側でも管理者に限定しています。
 - Workerは `worker.mjs` とルートのHTML/CSS/JSを `ASSETS` 定数として束ねる構成で、D1の `DB` バインディングと初期SQLマイグレーションを使用します。
-- 秘密値や実名の名簿はコードに入れません。サーバーで `SEAT_PASSWORD_SALT`、`SEAT_TEACHER_VERIFIER`、`SEAT_ADMIN_VERIFIER` を設定し、必要に応じて `SEAT_PUBLIC_ORIGIN` を正規オリジンに指定します。
+- 秘密値や実名の名簿はコードに入れません。サーバーで `SEAT_PASSWORD_SALT`、`SEAT_PASSWORD_PEPPER`、`SEAT_TEACHER_VERIFIER`、`SEAT_ADMIN_VERIFIER` を設定し、必要に応じて `SEAT_PUBLIC_ORIGIN` を正規オリジンに指定します。
 - 学校のNode.jsサーバーに移す際は、校内の認証・権限管理と保存先を実環境に合わせたうえで、`/api` の役割を引き継ぎます。現在のプレビューの共有範囲は変更しません。
