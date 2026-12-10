@@ -38,7 +38,20 @@
     };
   }
 
-  const storage = createStorageAdapter();
+  const rawStorage = createStorageAdapter();
+  const STORAGE_PREFIX = "zaseki-attendance-preview:v1:";
+  const storage = {
+    type: rawStorage.type,
+    getItem: (key) => rawStorage.getItem(STORAGE_PREFIX + key),
+    setItem: (key, value) => rawStorage.setItem(STORAGE_PREFIX + key, value),
+    removeItem: (key) => rawStorage.removeItem(STORAGE_PREFIX + key),
+  };
+  // The preview's switch is not an authentication mechanism. A school-server
+  // deployment must enforce access to the roster/seat write endpoints on the server.
+  const sharedOnly = new URLSearchParams(location.search).get("view") === "shared";
+  const schoolCalendar = new Intl.DateTimeFormat("ja-JP", {
+    timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", weekday: "short",
+  });
 
   // ===== State =====
   const state = {
@@ -49,6 +62,10 @@
     seats: [],
     history: [],
     view: "seating",
+    published: null,
+    schoolDay: "",
+    schoolDateText: "",
+    period: 1,
     showHistory: false,
     rotate180: true,
     csvEncoding: "UTF-8",
@@ -64,6 +81,23 @@
   // ===== DOM =====
   const el = {
     envBanner: document.getElementById("envBanner"),
+    viewSwitch: document.getElementById("viewSwitch"),
+    publishedNote: document.getElementById("publishedNote"),
+    lessonDate: document.getElementById("lessonDate"),
+    lessonPeriod: document.getElementById("lessonPeriod"),
+    editorStatus: document.getElementById("editorStatus"),
+    confirmStatus: document.getElementById("confirmStatus"),
+    btnConfirmSeats: document.getElementById("btnConfirmSeats"),
+    unassignedPanel: document.getElementById("unassignedPanel"),
+    unassignedTitle: document.getElementById("unassignedTitle"),
+    absencePanel: document.getElementById("absencePanel"),
+    absenceContext: document.getElementById("absenceContext"),
+    absenceCount: document.getElementById("absenceCount"),
+    absenceEmpty: document.getElementById("absenceEmpty"),
+    absenceList: document.getElementById("absenceList"),
+    absenceCopyText: document.getElementById("absenceCopyText"),
+    absenceNotice: document.getElementById("absenceNotice"),
+    btnCopyAbsences: document.getElementById("btnCopyAbsences"),
 
     classButtons: document.getElementById("classButtons"),
     classTitle: document.getElementById("classTitle"),
@@ -131,8 +165,205 @@
     return `${state.selectedGrade}-${state.selectedClass}`;
   }
 
+  function isEditor() {
+    return state.view === "students" && !sharedOnly;
+  }
+
+  function setView(view) {
+    if (sharedOnly && view !== "seating") return;
+    if (state.view === view) return;
+    state.view = view;
+    state.selection = null;
+    state.showHistory = false;
+    cleanupDrag();
+    el.absenceNotice.textContent = "";
+    if (!isEditor()) loadPublished();
+    render();
+  }
+
+  function schoolDate(now = new Date()) {
+    const parts = Object.fromEntries(schoolCalendar.formatToParts(now).map(({ type, value }) => [type, value]));
+    return {
+      key: parts.year + "-" + parts.month + "-" + parts.day,
+      label: Number(parts.month) + "/" + Number(parts.day) + "（" + parts.weekday + "）",
+    };
+  }
+
+  function refreshSchoolDay(now = new Date()) {
+    const today = schoolDate(now);
+    if (today.key === state.schoolDay) return false;
+    state.schoolDay = today.key;
+    state.schoolDateText = today.label;
+    state.period = clampInt(storage.getItem("period-" + today.key), 1, 7, 1);
+    el.absenceNotice.textContent = "";
+    return true;
+  }
+
+  function checkDateRollover() {
+    if (!refreshSchoolDay()) return;
+    renderTop();
+    if (!isEditor()) renderSeating();
+  }
+
+  function validAttendanceNumber(n) {
+    return Number.isInteger(n) && (n >= 1 && n <= 99 ||
+      n >= 1000 && n <= 9999 && n % 100 > 0 &&
+      Math.floor(n / 100) === state.selectedGrade * 10 + state.selectedClass);
+  }
+
+  function studentCode(st) {
+    const n = Number(st.attendanceNumber);
+    if (!validAttendanceNumber(n)) return "番号未設定";
+    if (n >= 1000) return String(n);
+    return String(state.selectedGrade) + String(state.selectedClass) + String(n).padStart(2, "0");
+  }
+
+  function classLabel() {
+    return state.selectedGrade + "年" + state.selectedClass + "組";
+  }
+
+  function makeDemoSnapshot() {
+    const layout = { rows: 6, cols: 6 };
+    const students = makeSampleStudents(classKey(), state.selectedGrade, state.selectedClass);
+    const seats = makeSeats(layout.rows, layout.cols);
+    seats.forEach((seat, i) => {
+      if (i < 32) seat.studentId = students[i].id;
+    });
+    return { layout, students, seats, sample: true };
+  }
+
+  function draftSnapshot() {
+    return { layout: state.layout, students: state.students, seats: state.seats };
+  }
+
+  function loadPublished() {
+    const saved = safeParse(storage.getItem("published-" + classKey()), null);
+    state.published = saved?.layout && Array.isArray(saved.students) && Array.isArray(saved.seats)
+      ? saved
+      : makeDemoSnapshot();
+  }
+
+  function draftChanged() {
+    const { layout, students, seats } = state.published;
+    return JSON.stringify(draftSnapshot()) !== JSON.stringify({ layout, students, seats });
+  }
+
+  function confirmSeats() {
+    if (!isEditor()) return;
+    const numbers = new Set();
+    const studentsById = new Map(state.students.map((st) => [st.id, st]));
+    for (const seat of state.seats) {
+      if (!seat.studentId) continue;
+      const st = studentsById.get(seat.studentId);
+      const code = st ? studentCode(st) : "番号未設定";
+      if (!st || code === "番号未設定" || !String(st.name || "").trim() || numbers.has(code)) {
+        el.confirmStatus.textContent = "確定できません。配置済みの生徒の出席番号・氏名と、番号の重複を確認してください。";
+        return;
+      }
+      numbers.add(code);
+    }
+    state.published = { ...deepClone(draftSnapshot()), confirmedAt: new Date().toISOString() };
+    storage.setItem("published-" + classKey(), JSON.stringify(state.published));
+    // Drafts, CSV, and history are separate from shared data. Only this action publishes.
+    saveToHistory("座席を確定");
+    el.confirmStatus.textContent = classLabel() + "の座席を確定しました。共用画面に反映済みです。";
+  }
+
+  function attendancePrefix() {
+    return "absence-" + state.schoolDay + "-" + classKey() + "-" + state.period + ":";
+  }
+
+  function attendanceKey(st) {
+    return attendancePrefix() + studentCode(st);
+  }
+
+  function isAbsent(st) {
+    return studentCode(st) !== "番号未設定" && storage.getItem(attendanceKey(st)) === "1";
+  }
+
+  function listedAbsences() {
+    const visible = new Set(state.published.seats.map((seat) => seat.studentId).filter(Boolean));
+    return state.published.students.filter((st) => visible.has(st.id) && isAbsent(st))
+      .sort((a, b) => studentCode(a).localeCompare(studentCode(b)));
+  }
+
+  function absenceContext() {
+    return state.schoolDateText + " " + state.period + "時間目　" + classLabel();
+  }
+
+  function buildAbsenceText(absences) {
+    const singleLine = (s) => String(s || "").replace(/[\r\n\t]+/g, " ").trim();
+    return [absenceContext() + "　欠席 " + absences.length + "名",
+      ...absences.map((st) => studentCode(st) + "　" + singleLine(st.name))].join("\n");
+  }
+
+  function toggleAbsence(st) {
+    if (isEditor() || studentCode(st) === "番号未設定") return;
+    // If the date changed while the tab was idle, refresh first and do not
+    // accidentally carry a click on yesterday's period over to today's first period.
+    if (refreshSchoolDay()) {
+      renderTop();
+      renderSeating();
+      el.absenceNotice.textContent = "日付が切り替わりました。校時を確認してから登録してください。";
+      return;
+    }
+    const wasAbsent = isAbsent(st);
+    if (wasAbsent) storage.removeItem(attendanceKey(st));
+    else storage.setItem(attendanceKey(st), "1");
+    renderSeating();
+    const nextButton = [...el.seatingGrid.querySelectorAll(".absence-toggle")]
+      .find((button) => button.dataset.studentId === st.id);
+    nextButton?.focus({ preventScroll: true });
+    el.absenceNotice.textContent = st.name + (wasAbsent ? " の欠席を取り消しました。" : " を欠席にしました。");
+  }
+
+  function renderAbsencePanel() {
+    const absences = listedAbsences();
+    el.absenceContext.textContent = absenceContext();
+    el.absenceCount.textContent = absences.length + "名";
+    el.absenceEmpty.classList.toggle("hidden", absences.length > 0);
+    el.btnCopyAbsences.disabled = absences.length === 0;
+    el.absenceList.replaceChildren();
+    for (const st of absences) {
+      const row = document.createElement("li");
+      const code = document.createElement("span");
+      code.className = "absence-id";
+      code.textContent = studentCode(st);
+      row.append(code, document.createTextNode(st.name));
+      el.absenceList.appendChild(row);
+    }
+    el.absenceCopyText.value = absences.length ? buildAbsenceText(absences) : "";
+    el.absenceCopyText.classList.add("hidden");
+  }
+
+  async function copyAbsences() {
+    if (isEditor()) return;
+    if (refreshSchoolDay()) { renderTop(); renderSeating(); return; }
+    const absences = listedAbsences();
+    if (!absences.length) return;
+    const value = buildAbsenceText(absences);
+    try {
+      await navigator.clipboard.writeText(value);
+      el.absenceNotice.textContent = "コピーしました。Teamsにそのまま貼り付けられます。";
+    } catch {
+      el.absenceCopyText.value = value;
+      el.absenceCopyText.classList.remove("hidden");
+      el.absenceCopyText.focus();
+      el.absenceCopyText.select();
+      try {
+        if (document.execCommand("copy")) {
+          el.absenceCopyText.classList.add("hidden");
+          el.btnCopyAbsences.focus();
+          el.absenceNotice.textContent = "コピーしました。Teamsにそのまま貼り付けられます。";
+          return;
+        }
+      } catch {}
+      el.absenceNotice.textContent = "直接コピーできなかったので、選択された文章を Ctrl+C または長押しでコピーしてください。";
+    }
+  }
+
   function makeSampleStudents(key, grade, classNum) {
-    return Array.from({ length: 45 }, (_, i) => ({
+    return Array.from({ length: 36 }, (_, i) => ({
       id: `${key}-${i + 1}`,
       name: `生徒${i + 1}`,
       attendanceNumber: i + 1,
@@ -230,7 +461,7 @@
     let inIframe = false;
     try { inIframe = window.top !== window.self; } catch { inIframe = true; }
     if (inIframe) {
-      msgs.push("埋め込み表示ではドラッグが無効な場合があります（クリック配置は利用できます）。");
+      if (isEditor()) msgs.push("埋め込み表示ではドラッグが効かない場合も、クリックで配置できます。");
     }
     if (msgs.length > 0) {
       el.envBanner.textContent = msgs.join(" ");
@@ -250,12 +481,13 @@
     const savedHistoryJson = storage.getItem(`history-${key}`);
     const savedRotate = storage.getItem(`rotate-${key}`);
 
-    state.rotate180 = parseBool(savedRotate, state.rotate180);
+    state.rotate180 = parseBool(savedRotate, true);
 
-    state.layout = normalizeLayout(savedLayoutJson ? safeParse(savedLayoutJson, state.layout) : state.layout);
+    state.layout = normalizeLayout(safeParse(savedLayoutJson, null));
 
     if (savedStudentsJson) {
-      state.students = safeParse(savedStudentsJson, []);
+      const roster = safeParse(savedStudentsJson, []);
+      state.students = Array.isArray(roster) ? roster : [];
     } else {
       state.students = makeSampleStudents(key, state.selectedGrade, state.selectedClass);
     }
@@ -265,11 +497,15 @@
       savedSeats = safeParse(savedSeatsJson, []);
       state.seats = Array.isArray(savedSeats) ? savedSeats : [];
     } else {
-      state.seats = [];
+      state.seats = !savedStudentsJson ? makeDemoSnapshot().seats : [];
     }
     ensureSeatsMatchLayout(savedSeats);
+    loadPublished();
 
-    state.history = savedHistoryJson ? safeParse(savedHistoryJson, []) : [];
+    const history = safeParse(savedHistoryJson, []);
+    state.history = Array.isArray(history) ? history : [];
+    el.absenceNotice.textContent = "";
+    el.confirmStatus.textContent = "";
 
     el.inputRows.value = String(state.layout.rows);
     el.inputCols.value = String(state.layout.cols);
@@ -280,6 +516,7 @@
   }
 
   function persistData() {
+    if (!isEditor()) return;
     const key = classKey();
     storage.setItem(`students-${key}`, JSON.stringify(state.students));
     storage.setItem(`seats-${key}`, JSON.stringify(state.seats));
@@ -290,10 +527,12 @@
 
   // ===== History =====
   function saveToHistory(description) {
+    if (!isEditor()) return;
     const item = {
       id: Date.now(),
       date: new Date().toLocaleString("ja-JP"),
       description: String(description || ""),
+      layout: deepClone(state.layout),
       seatArrangement: deepClone(state.seats),
       students: deepClone(state.students),
     };
@@ -303,6 +542,10 @@
   }
 
   function restoreFromHistory(item) {
+    if (!isEditor()) return;
+    if (item.layout) state.layout = normalizeLayout(item.layout);
+    el.inputRows.value = String(state.layout.rows);
+    el.inputCols.value = String(state.layout.cols);
     state.seats = deepClone(item.seatArrangement || []);
     state.students = deepClone(item.students || []);
     ensureSeatsMatchLayout(state.seats);
@@ -313,6 +556,7 @@
   }
 
   function deleteHistory(id) {
+    if (!isEditor()) return;
     state.history = state.history.filter((h) => h.id !== id);
     persistData();
     render();
@@ -320,6 +564,7 @@
 
   // ===== Students CRUD =====
   function addStudent() {
+    if (!isEditor()) return;
     const key = classKey();
     const maxAtt = state.students.reduce((m, s) => Math.max(m, Number(s.attendanceNumber) || 0), 0);
     state.students.push({
@@ -334,12 +579,14 @@
   }
 
   function updateStudent(id, field, value) {
+    if (!isEditor()) return;
     state.students = state.students.map((s) => (s.id === id ? { ...s, [field]: value } : s));
     persistData();
     render();
   }
 
   function deleteStudent(id) {
+    if (!isEditor()) return;
     state.students = state.students.filter((s) => s.id !== id);
     state.seats = state.seats.map((seat) => (seat.studentId === id ? { ...seat, studentId: null } : seat));
     if (state.selection?.studentId === id) state.selection = null;
@@ -349,6 +596,7 @@
 
   // ===== Seating operations =====
   function removeSeat(row, col) {
+    if (!isEditor()) return;
     const idx = seatIndex(row, col);
     if (!state.seats[idx]) return;
     state.seats[idx] = { ...state.seats[idx], studentId: null };
@@ -366,12 +614,14 @@
   }
 
   function autoArrange() {
+    if (!isEditor()) return;
     const shuffled = shuffleArray(state.students);
     state.seats = state.seats.map((seat, i) => ({ ...seat, studentId: shuffled[i]?.id || null }));
     saveToHistory("自動配置を実行");
   }
 
   function clearAll() {
+    if (!isEditor()) return;
     state.seats = state.seats.map((seat) => ({ ...seat, studentId: null }));
     saveToHistory("全座席をクリア");
   }
@@ -384,18 +634,21 @@
   }
 
   function selectStudent(studentId) {
+    if (!isEditor()) return;
     state.selection = { kind: "student", studentId };
     renderSelectionInfo();
     renderSeating();
   }
 
   function selectSeat(row, col, studentId) {
+    if (!isEditor()) return;
     state.selection = { kind: "seat", from: { row, col }, studentId };
     renderSelectionInfo();
     renderSeating();
   }
 
   function onSeatClick(row, col) {
+    if (!isEditor()) return;
     const idx = seatIndex(row, col);
     const targetSeat = state.seats[idx];
     if (!targetSeat) return;
@@ -451,11 +704,13 @@
 
   // ===== Drag & Drop (optional) =====
   function onDragStartFromSeat(studentId, row, col) {
+    if (!isEditor()) return;
     state.draggedStudentId = studentId;
     state.draggedFromSeat = { row, col };
   }
 
   function onDragStartFromList(studentId) {
+    if (!isEditor()) return;
     state.draggedStudentId = studentId;
     state.draggedFromSeat = null;
   }
@@ -466,6 +721,7 @@
   }
 
   function handleDrop(row, col) {
+    if (!isEditor()) return;
     const draggedId = state.draggedStudentId;
     if (!draggedId) return;
 
@@ -528,6 +784,7 @@
   }
 
   function exportCSV() {
+    if (!isEditor()) return;
     const csv = buildCSVText();
     const filename = `座席表_${state.selectedGrade}年${state.selectedClass}組_${new Date().toISOString().slice(0, 10)}.csv`;
 
@@ -565,6 +822,7 @@
   }
 
   function importStudentsCSV(file) {
+    if (!isEditor()) return;
     if (!file) return;
 
     if (file.size > 5 * 1024 * 1024) {
@@ -573,6 +831,7 @@
       return;
     }
 
+    const importClassKey = classKey();
     const encoding = state.csvEncoding || "UTF-8";
     const reader = new FileReader();
 
@@ -583,6 +842,7 @@
 
     reader.onload = (e) => {
       try {
+        if (!isEditor() || classKey() !== importClassKey) return;
         const text = e.target?.result;
         if (typeof text !== "string") throw new Error("ファイル内容が不正です");
 
@@ -604,6 +864,7 @@
         const key = classKey();
         const imported = [];
         const errors = [];
+        const usedNumbers = new Set();
 
         dataLines.forEach((line, idx) => {
           const lineNum = idx + 2;
@@ -621,11 +882,18 @@
             return;
           }
 
-          const att = parseInt(attendanceRaw, 10);
-          if (Number.isNaN(att) || att < 1) {
+          const att = /^\d{1,4}$/.test(attendanceRaw) ? Number(attendanceRaw) : NaN;
+          if (!validAttendanceNumber(att)) {
             errors.push(`${lineNum}行目: 出席番号が不正です（${attendanceRaw}）`);
             return;
           }
+
+          const number = studentCode({ attendanceNumber: att });
+          if (usedNumbers.has(number)) {
+            errors.push(`${lineNum}行目: 出席番号が重複しています（${attendanceRaw}）`);
+            return;
+          }
+          usedNumbers.add(number);
 
           imported.push({
             id: `${key}-${Date.now()}-${idx}`,
@@ -703,7 +971,6 @@
           state.selectedGrade = g;
           state.selectedClass = c;
           loadData();
-          persistData();
           render();
         });
         block.appendChild(btn);
@@ -714,34 +981,34 @@
   }
 
   function renderTop() {
-    el.classTitle.textContent = `${state.selectedGrade}年${state.selectedClass}組`;
-
-    if (state.view === "seating") {
-      el.btnViewSeating.classList.add("blue");
-      el.btnViewSeating.classList.remove("gray");
-      el.btnViewStudents.classList.add("gray");
-      el.btnViewStudents.classList.remove("blue");
-
-      el.controlsSeating.classList.remove("hidden");
-      el.controlsStudents.classList.add("hidden");
-      el.viewSeating.classList.remove("hidden");
-      el.viewStudents.classList.add("hidden");
-    } else {
-      el.btnViewStudents.classList.add("blue");
-      el.btnViewStudents.classList.remove("gray");
-      el.btnViewSeating.classList.add("gray");
-      el.btnViewSeating.classList.remove("blue");
-
-      el.controlsStudents.classList.remove("hidden");
-      el.controlsSeating.classList.add("hidden");
-      el.viewStudents.classList.remove("hidden");
-      el.viewSeating.classList.add("hidden");
-    }
-
+    const editing = isEditor();
+    document.body.dataset.mode = editing ? "editor" : "shared";
+    el.classTitle.textContent = classLabel();
+    el.viewSwitch.classList.toggle("hidden", sharedOnly);
+    el.btnViewSeating.classList.toggle("blue", !editing);
+    el.btnViewSeating.classList.toggle("gray", editing);
+    el.btnViewSeating.setAttribute("aria-pressed", String(!editing));
+    el.btnViewStudents.classList.toggle("blue", editing);
+    el.btnViewStudents.classList.toggle("gray", !editing);
+    el.btnViewStudents.setAttribute("aria-pressed", String(editing));
+    el.controlsSeating.classList.toggle("hidden", !editing);
+    el.controlsStudents.classList.toggle("hidden", !editing);
+    el.viewStudents.classList.toggle("hidden", !editing);
+    el.editorStatus.classList.toggle("hidden", !editing);
+    el.unassignedPanel.classList.toggle("hidden", !editing);
+    el.absencePanel.classList.toggle("hidden", editing);
+    el.publishedNote.textContent = editing
+      ? "学生管理：座席や名簿の編集は、確定後に共用画面へ反映されます"
+      : "共用画面：席は確定済み。変更できるのは欠席だけです";
+    if (editing) el.confirmStatus.textContent = draftChanged()
+      ? "未確定の変更があります"
+      : state.published.sample ? "仮の座席表で試せます" : "確定済み";
+    el.lessonDate.dateTime = state.schoolDay;
+    el.lessonDate.textContent = state.schoolDateText;
+    el.lessonPeriod.value = String(state.period);
     el.historyCount.textContent = String(state.history.length);
-
     el.rotateState.textContent = state.rotate180 ? "ON" : "OFF";
-    el.btnToggleRotate.setAttribute("aria-pressed", state.rotate180 ? "true" : "false");
+    el.btnToggleRotate.setAttribute("aria-pressed", String(state.rotate180));
   }
 
   function renderSelectionInfo() {
@@ -761,108 +1028,126 @@
   }
 
   function renderSeating() {
-    el.seatingGrid.style.gridTemplateColumns = `repeat(${state.layout.cols}, minmax(0, 1fr))`;
-
+    const editing = isEditor();
+    const { layout, students, seats } = editing ? draftSnapshot() : state.published;
+    const studentMap = new Map(students.map((st) => [st.id, st]));
+    el.seatingGrid.style.gridTemplateColumns = "repeat(" + layout.cols + ", minmax(var(--seat-min-width), 1fr))";
+    el.seatingGrid.style.minWidth = "calc(" + layout.cols + " * var(--seat-min-width) + " + (layout.cols - 1) + " * 10px)";
     el.seatingGrid.classList.toggle("rot180", state.rotate180);
     el.seatingCard.classList.toggle("rot180", state.rotate180);
+    el.seatingGrid.replaceChildren();
 
-    el.seatingGrid.innerHTML = "";
-
-    for (const seat of state.seats) {
+    for (const seat of seats) {
+      const st = studentMap.get(seat.studentId);
       const cell = document.createElement("div");
       cell.className = "seat";
       cell.dataset.row = String(seat.row);
       cell.dataset.col = String(seat.col);
-
-      // highlight selected seat
-      if (state.selection?.kind === "seat") {
-        if (state.selection.from.row === seat.row && state.selection.from.col === seat.col) {
-          cell.classList.add("selected");
-        }
+      const coordinate = (seat.row + 1) + "行" + (seat.col + 1) + "列";
+      cell.setAttribute("aria-label", coordinate);
+      if (editing) {
+        cell.addEventListener("dragover", (event) => event.preventDefault());
+        cell.addEventListener("drop", (event) => { event.preventDefault(); handleDrop(seat.row, seat.col); });
+        if (state.selection?.kind === "seat" &&
+            state.selection.from.row === seat.row && state.selection.from.col === seat.col) cell.classList.add("selected");
       }
 
-      cell.addEventListener("click", () => onSeatClick(seat.row, seat.col));
-
-      // Drag drop
-      cell.addEventListener("dragover", (e) => e.preventDefault());
-      cell.addEventListener("drop", () => handleDrop(seat.row, seat.col));
-
-      const st = seat.studentId ? state.students.find((s) => s.id === seat.studentId) : null;
-
       if (st) {
+        const absent = !editing && isAbsent(st);
+        cell.classList.toggle("is-absent", absent);
         const card = document.createElement("div");
         card.className = "seat-card";
-        card.draggable = true;
-        card.addEventListener("dragstart", () => onDragStartFromSeat(st.id, seat.row, seat.col));
-
-        const rm = document.createElement("button");
-        rm.type = "button";
-        rm.className = "seat-remove";
-        rm.textContent = "×";
-        rm.addEventListener("click", (e) => {
-          e.stopPropagation();
-          removeSeat(seat.row, seat.col);
-        });
-
+        const gradeID = studentCode(st);
+        const label = document.createElement(editing ? "button" : "div");
+        label.className = "seat-text";
         const num = document.createElement("div");
         num.className = "num";
-        num.textContent = String(st.attendanceNumber ?? "");
-
+        num.textContent = gradeID;
         const name = document.createElement("div");
         name.className = "name";
         name.textContent = String(st.name ?? "");
-
-        card.appendChild(rm);
-        card.appendChild(num);
-        card.appendChild(name);
+        label.append(num, name);
+        card.appendChild(label);
+        if (editing) {
+          label.type = "button";
+          label.setAttribute("aria-label", coordinate + " " + st.name + "を選択");
+          label.addEventListener("click", () => onSeatClick(seat.row, seat.col));
+          card.draggable = true;
+          card.addEventListener("dragstart", (event) => {
+            if (event.dataTransfer) event.dataTransfer.setData("text/plain", st.id);
+            onDragStartFromSeat(st.id, seat.row, seat.col);
+          });
+          card.addEventListener("dragend", cleanupDrag);
+          const rm = document.createElement("button");
+          rm.type = "button";
+          rm.className = "seat-remove";
+          rm.textContent = "×";
+          rm.setAttribute("aria-label", st.name + "を未配置に戻す");
+          rm.addEventListener("click", () => removeSeat(seat.row, seat.col));
+          card.appendChild(rm);
+        } else {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "absence-toggle";
+          button.dataset.studentId = st.id;
+          button.textContent = absent ? "取消" : "欠席";
+          button.setAttribute("aria-pressed", String(absent));
+          button.setAttribute("aria-label", st.name + (absent ? "の欠席を取り消す" : "を欠席にする"));
+          button.disabled = gradeID === "番号未設定";
+          button.addEventListener("click", () => toggleAbsence(st));
+          card.appendChild(button);
+        }
         cell.appendChild(card);
       } else {
-        const coord = document.createElement("div");
-        coord.className = "coord";
-        coord.textContent = `${seat.row + 1}-${seat.col + 1}`;
+        const coord = document.createElement(editing ? "button" : "div");
+        coord.className = editing ? "coord seat-empty-target" : "coord";
+        coord.textContent = (seat.row + 1) + "-" + (seat.col + 1);
+        if (editing) {
+          coord.type = "button";
+          coord.setAttribute("aria-label", coordinate + " 空席");
+          coord.addEventListener("click", () => onSeatClick(seat.row, seat.col));
+        }
         cell.appendChild(coord);
       }
-
       el.seatingGrid.appendChild(cell);
     }
-
-    // unassigned list
-    const unassigned = unassignedStudents();
-    el.unassignedList.innerHTML = "";
-
-    if (unassigned.length === 0) {
-      const note = document.createElement("div");
-      note.className = "empty-note";
-      note.textContent = "全員配置済み";
-      el.unassignedList.appendChild(note);
-    } else {
+    if (editing) {
+      const unassigned = unassignedStudents();
+      el.unassignedTitle.textContent = "未配置の生徒（" + unassigned.length + "名）";
+      el.unassignedList.replaceChildren();
+      if (!unassigned.length) {
+        const note = document.createElement("div");
+        note.className = "empty-note";
+        note.textContent = "全員配置済み";
+        el.unassignedList.appendChild(note);
+      }
       for (const st of unassigned) {
-        const pill = document.createElement("div");
+        const pill = document.createElement("button");
+        pill.type = "button";
         pill.className = "student-pill";
         pill.draggable = true;
-
-        pill.addEventListener("dragstart", () => onDragStartFromList(st.id));
+        pill.addEventListener("dragstart", (event) => {
+          if (event.dataTransfer) event.dataTransfer.setData("text/plain", st.id);
+          onDragStartFromList(st.id);
+        });
+        pill.addEventListener("dragend", cleanupDrag);
         pill.addEventListener("click", () => selectStudent(st.id));
-
-        if (state.selection?.kind === "student" && state.selection.studentId === st.id) {
-          pill.classList.add("selected");
-        }
-
-        const name = document.createElement("div");
+        const selected = state.selection?.kind === "student" && state.selection.studentId === st.id;
+        pill.classList.toggle("selected", selected);
+        pill.setAttribute("aria-pressed", String(selected));
+        const name = document.createElement("span");
         name.className = "pill-name";
         name.textContent = String(st.name ?? "");
-
-        const sub = document.createElement("div");
-        sub.className = "pill-sub";
-        sub.textContent = `出席番号: ${st.attendanceNumber ?? ""}`;
-
-        pill.appendChild(name);
-        pill.appendChild(sub);
+        const number = document.createElement("span");
+        number.className = "pill-sub";
+        number.textContent = studentCode(st);
+        pill.append(name, number);
         el.unassignedList.appendChild(pill);
       }
+      renderSelectionInfo();
+    } else {
+      renderAbsencePanel();
     }
-
-    renderSelectionInfo();
   }
 
   function renderStudents() {
@@ -1006,23 +1291,35 @@
     renderSidebar();
     renderTop();
     renderSeating();
-    renderStudents();
+    if (isEditor()) renderStudents();
     renderHistoryModal();
   }
 
   // ===== Events =====
-  el.btnViewSeating.addEventListener("click", () => { state.view = "seating"; render(); });
-  el.btnViewStudents.addEventListener("click", () => { state.view = "students"; render(); });
+  el.btnViewSeating.addEventListener("click", () => setView("seating"));
+  el.btnViewStudents.addEventListener("click", () => setView("students"));
+  el.btnConfirmSeats.addEventListener("click", confirmSeats);
+  el.btnCopyAbsences.addEventListener("click", copyAbsences);
+  el.lessonPeriod.addEventListener("change", () => {
+    const period = clampInt(el.lessonPeriod.value, 1, 7, 1);
+    refreshSchoolDay();
+    state.period = period;
+    storage.setItem(`period-${state.schoolDay}`, String(state.period));
+    el.absenceNotice.textContent = "";
+    renderTop();
+    if (!isEditor()) renderSeating();
+  });
 
   el.btnAutoArrange.addEventListener("click", autoArrange);
 
   el.btnClearAll.addEventListener("click", () => {
-    if (window.confirm("全座席をクリアしますか？")) clearAll();
+    if (isEditor() && window.confirm("編集中の全座席をクリアしますか？ 確定するまで共用画面には反映されません。")) clearAll();
   });
 
   el.btnSaveHistory.addEventListener("click", () => saveToHistory("手動保存"));
 
   el.btnToggleHistory.addEventListener("click", () => {
+    if (!isEditor()) return;
     state.showHistory = !state.showHistory;
     renderHistoryModal();
   });
@@ -1048,6 +1345,7 @@
   });
 
   el.btnToggleRotate.addEventListener("click", () => {
+    if (!isEditor()) return;
     state.rotate180 = !state.rotate180;
     persistData();
     render();
@@ -1071,6 +1369,7 @@
 
   // Layout change
   function applyLayoutChange() {
+    if (!isEditor()) return;
     const rows = clampInt(el.inputRows.value, 1, 10, state.layout.rows);
     const cols = clampInt(el.inputCols.value, 1, 10, state.layout.cols);
     const changed = rows !== state.layout.rows || cols !== state.layout.cols;
@@ -1110,7 +1409,22 @@
   });
 
   // ===== Init =====
+  refreshSchoolDay();
   loadData();
-  persistData();
   render();
+  window.setInterval(checkDateRollover, 10000);
+  window.addEventListener("focus", checkDateRollover);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") checkDateRollover();
+  });
+  window.addEventListener("storage", (event) => {
+    if (isEditor()) return;
+    if (event.key === STORAGE_PREFIX + `published-${classKey()}`) {
+      loadPublished();
+      renderTop();
+      renderSeating();
+    } else if (event.key?.startsWith(STORAGE_PREFIX + attendancePrefix())) {
+      renderSeating();
+    }
+  });
 })();
