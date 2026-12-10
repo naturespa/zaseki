@@ -535,3 +535,64 @@ tbody tr:hover{ background:#fafcff; }
   transform: rotate(180deg);
   transform-origin: center;
 }
+
+/* Attendance preview: shared seats and the editor have deliberately different actions. */
+.preview-note { font-size: 13px !important; }
+.view-description { color: #475569; font-size: .875rem; margin-top: .4rem; }
+.lesson-context { display: flex; gap: .75rem 1.5rem; flex-wrap: wrap; align-items: end; padding: .8rem 0 0; }
+.lesson-date, .lesson-period { display: grid; gap: .25rem; }
+.context-label { color: #475569; font-weight: 650; font-size: .875rem; }
+.lesson-date time { display: flex; align-items: center; min-height: 2.35rem; font-size: 1.2rem; font-weight: 800; }
+.lesson-period select {
+  min-width: 8.2rem; min-height: 2.35rem; border-radius: .55rem; border: 1px solid #94a3b8;
+  background-color: #fff; color: #0f172a; font-size: 1rem; padding: .3rem .6rem;
+}
+.editor-status { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; margin-top: .75rem; padding: .7rem .85rem; border-radius: .6rem; background: #eff6ff; color: #1e3a8a; }
+.editor-status #confirmStatus { flex: 1 1 15rem; font-size: .9rem; }
+body[data-mode="editor"] #viewStudents { margin-top: 1rem; }
+.seating-scroll { overflow: auto; padding: .25rem; min-width: 0; }
+#viewSeating .grid-3col > div { min-width: 0; }
+.seating-grid { --seat-min-width: 4.5rem; }
+.seat { min-height: 6rem; }
+body[data-mode="shared"] .seat { cursor: default; }
+body[data-mode="shared"] .seat:hover { border-color: #cbd5e1; }
+.seat .seat-card { display: flex; flex-direction: column; gap: .18rem; justify-content: center; align-items: stretch; padding: .34rem; }
+body[data-mode="shared"] .seat-card { cursor: default; }
+.seat .seat-text, .seat .seat-empty-target { display: grid; justify-items: center; align-content: center; gap: .17rem; width: 100%; }
+.seat button.seat-text, .seat button.seat-empty-target {
+  appearance: none; text-align: center; font: inherit; color: inherit; min-height: 2.75rem; border: 0; background: transparent;
+  border-radius: .35rem; padding: 0; cursor: pointer;
+}
+.seat button.seat-text { padding-inline: .9rem .2rem; }
+.seat-card .num { font-size: .78rem; }
+.seat-card .name { font-size: .875rem; line-height: 1.16; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.seat button.seat-remove { opacity: 1; width: 1.15rem; height: 1.15rem; left: .16rem; top: .16rem; right: auto; }
+.absence-toggle {
+  border: 1px solid #94a3b8; border-radius: .45rem; background: #fff; color: #253349; font-size: .83rem; font-weight: 800;
+  min-height: 2rem; margin-top: .12rem; cursor: pointer; padding: .15rem .26rem;
+}
+.absence-toggle:hover { border-color: #be123c; color: #9f1239; background: #fff1f2; }
+.seat.is-absent { border-color: #e588a7 !important; background: #fff1f2; }
+.seat.is-absent .seat-card { background: #fff1f2; }
+.seat.is-absent .absence-toggle { border-color: #b91c1c; background: #b91c1c; color: #fff; }
+.absence-card { padding: 1rem; }
+.absence-top { display: grid; justify-items: start; gap: .65rem; }
+.absence-top h3 { font-size: 1.05rem; margin: 0; }
+.absence-top h3 span { display: inline-block; margin-left: .35rem; padding: .16rem .5rem; border-radius: 1rem; background: #ffe4e6; color: #9f1239; font-size: .875rem; }
+.absence-top p { margin: .38rem 0 0; color: #475569; font-size: .875rem; }
+.absence-list { list-style: none; padding: 0; margin: .65rem 0 0; }
+.absence-list li { display: grid; grid-template-columns: 3.7rem minmax(0, 1fr); gap: .45rem; padding: .55rem .25rem; border-top: 1px solid #e2e8f0; line-height: 1.4; overflow-wrap: anywhere; }
+.absence-id { color: #1e3a8a; font-weight: 750; font-variant-numeric: tabular-nums; }
+.absence-notice { margin: .6rem 0 0; color: #334155; font-size: .875rem; }
+.absence-notice:empty { margin: 0; }
+#btnCopyAbsences:disabled { color: #475569; background: #e2e8f0; cursor: default; }
+.student-pill { text-align: left; font-family: inherit; }
+.student-pill span { display: block; }
+:where(button,select,input,textarea):focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; }
+@media (max-width: 600px) {
+  .seating-grid { --seat-min-width: 4.25rem; }
+  .seat { min-height: 5.4rem; }
+  .absence-toggle { min-height: 2.15rem; }
+  .controls-header { flex-wrap: wrap; }
+  .editor-status #btnConfirmSeats { width: 100%; }
+}
