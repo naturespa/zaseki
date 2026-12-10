@@ -49,6 +49,7 @@
   // The preview's switch is not an authentication mechanism. A school-server
   // deployment must enforce access to the roster/seat write endpoints on the server.
   const sharedOnly = new URLSearchParams(location.search).get("view") === "shared";
+  const snapshotCache = new Map();
   const schoolCalendar = new Intl.DateTimeFormat("ja-JP", {
     timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", weekday: "short",
   });
@@ -63,6 +64,16 @@
     history: [],
     view: "seating",
     published: null,
+    role: null,
+    absences: [],
+    attendanceSeq: 0,
+    attendanceLoaded: false,
+    seatSeq: 0,
+    seatReady: false,
+    seatLoadError: "",
+    checkingAbsence: false,
+    confirmingSeats: false,
+    deskAbove: storage.getItem("shared-desk") === "top",
     schoolDay: "",
     schoolDateText: "",
     period: 1,
@@ -82,6 +93,22 @@
   const el = {
     envBanner: document.getElementById("envBanner"),
     viewSwitch: document.getElementById("viewSwitch"),
+    roleBadge: document.getElementById("roleBadge"),
+    btnLogout: document.getElementById("btnLogout"),
+    roleDialog: document.getElementById("roleDialog"),
+    roleForm: document.getElementById("roleForm"),
+    rolePassword: document.getElementById("rolePassword"),
+    roleNotice: document.getElementById("roleNotice"),
+    btnRoleSubmit: document.getElementById("btnRoleSubmit"),
+    btnCloseRole: document.getElementById("btnCloseRole"),
+    btnSharedDesk: document.getElementById("btnSharedDesk"),
+    backendStatus: document.getElementById("backendStatus"),
+    absenceArchive: document.getElementById("absenceArchive"),
+    archiveForm: document.getElementById("archiveForm"),
+    archiveFrom: document.getElementById("archiveFrom"),
+    archiveTo: document.getElementById("archiveTo"),
+    btnArchiveCsv: document.getElementById("btnArchiveCsv"),
+    archiveNotice: document.getElementById("archiveNotice"),
     publishedNote: document.getElementById("publishedNote"),
     lessonDate: document.getElementById("lessonDate"),
     lessonPeriod: document.getElementById("lessonPeriod"),
@@ -165,20 +192,218 @@
     return `${state.selectedGrade}-${state.selectedClass}`;
   }
 
+
+  async function callApi(path, options = {}) {
+    const res = await fetch("./api/" + path, {
+      method: options.method || "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: options.body ? { "Content-Type": "application/json" } : undefined,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+    if (res.ok && options.csv) return res.blob();
+    let body = null;
+    try { body = await res.json(); } catch {}
+    if (!res.ok || !body) {
+      const error = new Error(body?.error || "通信に失敗しました。もう一度お試しください。");
+      error.status = res.status;
+      throw error;
+    }
+    return body;
+  }
+
+  function classQuery() {
+    return "grade=" + state.selectedGrade + "&group=" + state.selectedClass;
+  }
+
+  function contextKey() {
+    return classKey() + "/" + state.schoolDay + "/" + state.period;
+  }
+
+  function clearCurrentAbsences() {
+    state.attendanceSeq++;
+    state.absences = [];
+    state.attendanceLoaded = false;
+    el.absenceNotice.textContent = "";
+  }
+
+  async function syncAttendance() {
+    if (isEditor()) return;
+    const seq = ++state.attendanceSeq;
+    const key = contextKey();
+    const qp = classQuery() + "&period=" + state.period;
+    try {
+      const { date, absences } = await callApi("absence?" + qp);
+      if (isEditor() || seq !== state.attendanceSeq || key !== contextKey()) return;
+      if (state.schoolDay !== date) {
+        const school = schoolDate(new Date(date + "T03:00:00Z"));
+        state.schoolDay = date;
+        state.schoolDateText = school.label;
+        state.period = clampInt(storage.getItem("period-" + date), 1, 7, 1);
+        clearCurrentAbsences();
+        renderTop();
+        await syncAttendance();
+        return;
+      }
+      const change = !state.attendanceLoaded || JSON.stringify(absences) !== JSON.stringify(state.absences);
+      state.absences = absences;
+      state.attendanceLoaded = true;
+      el.backendStatus.textContent = state.seatLoadError;
+      if (change) {
+        const focused = document.activeElement?.dataset.studentId;
+        renderSeating();
+        if (focused) restoreAbsenceFocus(focused);
+      }
+    } catch (err) {
+      if (isEditor() || seq !== state.attendanceSeq || key !== contextKey()) return;
+      const changed = state.attendanceLoaded;
+      state.attendanceLoaded = false;
+      el.backendStatus.textContent = "欠席の最新状況を取得できません。再接続を確認しています。";
+      if (changed) renderSeating();
+    }
+  }
+
+  async function syncSeats() {
+    const key = classKey(), seq = ++state.seatSeq;
+    try {
+      const { snapshot } = await callApi("seats?" + classQuery());
+      if (seq !== state.seatSeq || key !== classKey()) return;
+      const changed = !state.seatReady || JSON.stringify(state.published) !== JSON.stringify(snapshot);
+      state.seatReady = true;
+      state.seatLoadError = "";
+      snapshotCache.set(key, snapshot);
+      state.published = snapshot;
+      if (isEditor()) {
+        if (!storage.getItem("students-" + key)) {
+          loadData();
+          render();
+        } else renderTop();
+      } else if (changed) {
+        const focused = document.activeElement?.dataset.studentId;
+        renderSeating();
+        if (focused) restoreAbsenceFocus(focused);
+      }
+    } catch {
+      if (seq !== state.seatSeq || key !== classKey()) return;
+      state.seatReady = false;
+      state.seatLoadError = "確定した座席表を読み込めません。再接続を確認しています。";
+      el.backendStatus.textContent = state.seatLoadError;
+      if (!isEditor()) renderSeating();
+    }
+  }
+
+  function refreshViews() {
+    void syncSeats();
+    if (!isEditor()) void syncAttendance();
+  }
+
+  function restoreAbsenceFocus(studentId) {
+    const button = [...el.seatingGrid.querySelectorAll(".absence-toggle")]
+      .find(b => b.dataset.studentId === studentId);
+    button?.focus({ preventScroll: true });
+  }
+
+  async function openEditor() {
+    if (sharedOnly) return;
+    try {
+      const { role } = await callApi("session");
+      state.role = role;
+      if (role) { setView("students"); return; }
+      el.roleNotice.textContent = "";
+    } catch {
+      el.roleNotice.textContent = "ログイン状態を確認できませんでした。接続をご確認ください。";
+    }
+    el.rolePassword.value = "";
+    if (!el.roleDialog.open) el.roleDialog.showModal();
+    el.rolePassword.focus();
+  }
+
+  function onSessionExpired() {
+    state.role = null;
+    setView("seating");
+    el.backendStatus.textContent = "ログインし直すと、保存していた編集中の座席から再開できます。";
+  }
+
+  async function loginEditor(event) {
+    event.preventDefault();
+    if (sharedOnly || el.btnRoleSubmit.disabled) return;
+    const pw = el.rolePassword.value;
+    el.btnRoleSubmit.disabled = true;
+    el.roleNotice.textContent = "";
+    try {
+      const result = await callApi("login", { method:"POST", body:{password:pw} });
+      state.role = result.role;
+      el.rolePassword.value = "";
+      el.roleDialog.close();
+      setView("students");
+    } catch (err) {
+      el.roleNotice.textContent = err.message;
+      el.rolePassword.select();
+    } finally {
+      el.btnRoleSubmit.disabled = false;
+    }
+  }
+
+  async function logoutEditor() {
+    try {
+      await callApi("logout", { method:"POST" });
+      onSessionExpired();
+      el.backendStatus.textContent = "ログアウトしました。";
+    } catch (err) {
+      el.backendStatus.textContent = err.message;
+    }
+  }
+
+  async function downloadAbsence(event) {
+    event.preventDefault();
+    if (!isEditor() || state.role !== "admin" || el.btnArchiveCsv.disabled) return;
+    const from = el.archiveFrom.value, to = el.archiveTo.value;
+    if (!from || !to || from > to) {
+      el.archiveNotice.textContent = "開始日・終了日を確認してください。";
+      return;
+    }
+    el.btnArchiveCsv.disabled = true;
+    el.archiveNotice.textContent = "欠席履歴を取得中です。";
+    try {
+      const file = await callApi("absence.csv?from=" + from + "&to=" + to, {csv:true});
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "欠席履歴_" + from + "_" + to + ".csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      el.archiveNotice.textContent = "CSVのダウンロードを開始しました。";
+    } catch (err) {
+      if (err.status === 401) onSessionExpired();
+      el.archiveNotice.textContent = err.message;
+    } finally {
+      el.btnArchiveCsv.disabled = false;
+    }
+  }
+
   function isEditor() {
-    return state.view === "students" && !sharedOnly;
+    return state.view === "students" && !sharedOnly && !!state.role;
   }
 
   function setView(view) {
-    if (sharedOnly && view !== "seating") return;
+    if ((sharedOnly || !state.role) && view !== "seating") return;
     if (state.view === view) return;
     state.view = view;
     state.selection = null;
     state.showHistory = false;
     cleanupDrag();
     el.absenceNotice.textContent = "";
-    if (!isEditor()) loadPublished();
+    if (isEditor()) {
+      loadData();
+      el.backendStatus.textContent = "";
+    } else {
+      loadPublished();
+      clearCurrentAbsences();
+    }
     render();
+    refreshViews();
   }
 
   function schoolDate(now = new Date()) {
@@ -202,7 +427,11 @@
   function checkDateRollover() {
     if (!refreshSchoolDay()) return;
     renderTop();
-    if (!isEditor()) renderSeating();
+    if (!isEditor()) {
+      clearCurrentAbsences();
+      renderSeating();
+      void syncAttendance();
+    }
   }
 
   function validAttendanceNumber(n) {
@@ -237,10 +466,9 @@
   }
 
   function loadPublished() {
-    const saved = safeParse(storage.getItem("published-" + classKey()), null);
-    state.published = saved?.layout && Array.isArray(saved.students) && Array.isArray(saved.seats)
-      ? saved
-      : makeDemoSnapshot();
+    const snapshot = snapshotCache.get(classKey());
+    state.seatReady = !!snapshot;
+    state.published = snapshot || makeDemoSnapshot();
   }
 
   function draftChanged() {
@@ -248,8 +476,8 @@
     return JSON.stringify(draftSnapshot()) !== JSON.stringify({ layout, students, seats });
   }
 
-  function confirmSeats() {
-    if (!isEditor()) return;
+  async function confirmSeats() {
+    if (!isEditor() || state.confirmingSeats) return;
     const numbers = new Set();
     const studentsById = new Map(state.students.map((st) => [st.id, st]));
     for (const seat of state.seats) {
@@ -262,29 +490,34 @@
       }
       numbers.add(code);
     }
-    state.published = { ...deepClone(draftSnapshot()), confirmedAt: new Date().toISOString() };
-    storage.setItem("published-" + classKey(), JSON.stringify(state.published));
-    // Drafts, CSV, and history are separate from shared data. Only this action publishes.
-    saveToHistory("座席を確定");
-    el.confirmStatus.textContent = classLabel() + "の座席を確定しました。共用画面に反映済みです。";
-  }
-
-  function attendancePrefix() {
-    return "absence-" + state.schoolDay + "-" + classKey() + "-" + state.period + ":";
-  }
-
-  function attendanceKey(st) {
-    return attendancePrefix() + studentCode(st);
+    const classAtSubmit = classKey();
+    state.confirmingSeats = true;
+    el.btnConfirmSeats.disabled = true;
+    el.confirmStatus.textContent = "確定中です…";
+    try {
+      const result = await callApi("seats", { method:"PUT", body:{
+        grade:state.selectedGrade, group:state.selectedClass, snapshot:draftSnapshot(),
+      } });
+      snapshotCache.set(classAtSubmit, result.snapshot);
+      if (!isEditor() || classKey() !== classAtSubmit) return;
+      state.published = result.snapshot;
+      saveToHistory("座席を確定");
+      el.confirmStatus.textContent = classLabel() + "の座席を確定しました。共用画面に反映済みです。";
+    } catch (err) {
+      if (err.status === 401) onSessionExpired();
+      else if (isEditor() && classKey() === classAtSubmit) el.confirmStatus.textContent = err.message;
+    } finally {
+      state.confirmingSeats = false;
+      el.btnConfirmSeats.disabled = false;
+    }
   }
 
   function isAbsent(st) {
-    return studentCode(st) !== "番号未設定" && storage.getItem(attendanceKey(st)) === "1";
+    return state.absences.some(item => item.code === studentCode(st));
   }
 
   function listedAbsences() {
-    const visible = new Set(state.published.seats.map((seat) => seat.studentId).filter(Boolean));
-    return state.published.students.filter((st) => visible.has(st.id) && isAbsent(st))
-      .sort((a, b) => studentCode(a).localeCompare(studentCode(b)));
+    return state.absences.map(item => ({ ...item }));
   }
 
   function absenceContext() {
@@ -294,27 +527,47 @@
   function buildAbsenceText(absences) {
     const singleLine = (s) => String(s || "").replace(/[\r\n\t]+/g, " ").trim();
     return [absenceContext() + "　欠席 " + absences.length + "名",
-      ...absences.map((st) => studentCode(st) + "　" + singleLine(st.name))].join("\n");
+      ...absences.map((st) => st.code + "　" + singleLine(st.name))].join("\n");
   }
 
-  function toggleAbsence(st) {
-    if (isEditor() || studentCode(st) === "番号未設定") return;
-    // If the date changed while the tab was idle, refresh first and do not
-    // accidentally carry a click on yesterday's period over to today's first period.
+  async function toggleAbsence(st) {
+    if (isEditor() || !state.seatReady || !state.attendanceLoaded || state.checkingAbsence) return;
+    const code = studentCode(st);
+    if (code === "番号未設定") return;
     if (refreshSchoolDay()) {
+      clearCurrentAbsences();
       renderTop();
       renderSeating();
+      void syncAttendance();
       el.absenceNotice.textContent = "日付が切り替わりました。校時を確認してから登録してください。";
       return;
     }
     const wasAbsent = isAbsent(st);
-    if (wasAbsent) storage.removeItem(attendanceKey(st));
-    else storage.setItem(attendanceKey(st), "1");
+    const key = contextKey();
+    state.attendanceSeq++;
+    state.checkingAbsence = true;
     renderSeating();
-    const nextButton = [...el.seatingGrid.querySelectorAll(".absence-toggle")]
-      .find((button) => button.dataset.studentId === st.id);
-    nextButton?.focus({ preventScroll: true });
-    el.absenceNotice.textContent = st.name + (wasAbsent ? " の欠席を取り消しました。" : " を欠席にしました。");
+    try {
+      await callApi("absence", { method:"PUT", body:{
+        date:state.schoolDay, grade:state.selectedGrade, group:state.selectedClass,
+        period:state.period, code, absent:!wasAbsent,
+      } });
+      if (!isEditor() && key === contextKey()) {
+        state.absences = wasAbsent
+          ? state.absences.filter(item => item.code !== code)
+          : [...state.absences.filter(item => item.code !== code),{code,name:st.name}].sort((a,b)=>a.code.localeCompare(b.code));
+        el.absenceNotice.textContent = st.name + (wasAbsent ? " の欠席を取り消しました。" : " を欠席にしました。");
+      }
+    } catch (err) {
+      if (!isEditor() && key === contextKey()) el.absenceNotice.textContent = err.message;
+    } finally {
+      state.checkingAbsence = false;
+      if (!isEditor()) {
+        renderSeating();
+        if (key === contextKey()) restoreAbsenceFocus(st.id);
+        void syncAttendance();
+      }
+    }
   }
 
   function renderAbsencePanel() {
@@ -322,13 +575,16 @@
     el.absenceContext.textContent = absenceContext();
     el.absenceCount.textContent = absences.length + "名";
     el.absenceEmpty.classList.toggle("hidden", absences.length > 0);
-    el.btnCopyAbsences.disabled = absences.length === 0;
+    el.absenceEmpty.textContent = state.attendanceLoaded
+      ? "欠席登録はありません。座席の「欠席」を押すと追加されます。"
+      : "欠席一覧を読み込んでいます。";
+    el.btnCopyAbsences.disabled = !state.attendanceLoaded || absences.length === 0;
     el.absenceList.replaceChildren();
     for (const st of absences) {
       const row = document.createElement("li");
       const code = document.createElement("span");
       code.className = "absence-id";
-      code.textContent = studentCode(st);
+      code.textContent = st.code;
       row.append(code, document.createTextNode(st.name));
       el.absenceList.appendChild(row);
     }
@@ -337,8 +593,8 @@
   }
 
   async function copyAbsences() {
-    if (isEditor()) return;
-    if (refreshSchoolDay()) { renderTop(); renderSeating(); return; }
+    if (isEditor() || !state.attendanceLoaded) return;
+    if (refreshSchoolDay()) { clearCurrentAbsences(); renderTop(); renderSeating(); void syncAttendance(); return; }
     const absences = listedAbsences();
     if (!absences.length) return;
     const value = buildAbsenceText(absences);
@@ -474,6 +730,7 @@
   // ===== Persistence =====
   function loadData() {
     const key = classKey();
+    loadPublished();
 
     const savedLayoutJson = storage.getItem(`layout-${key}`);
     const savedStudentsJson = storage.getItem(`students-${key}`);
@@ -483,13 +740,13 @@
 
     state.rotate180 = parseBool(savedRotate, true);
 
-    state.layout = normalizeLayout(safeParse(savedLayoutJson, null));
+    state.layout = normalizeLayout(safeParse(savedLayoutJson, state.published.layout));
 
     if (savedStudentsJson) {
       const roster = safeParse(savedStudentsJson, []);
       state.students = Array.isArray(roster) ? roster : [];
     } else {
-      state.students = makeSampleStudents(key, state.selectedGrade, state.selectedClass);
+      state.students = deepClone(state.published.students);
     }
 
     let savedSeats = null;
@@ -497,10 +754,9 @@
       savedSeats = safeParse(savedSeatsJson, []);
       state.seats = Array.isArray(savedSeats) ? savedSeats : [];
     } else {
-      state.seats = !savedStudentsJson ? makeDemoSnapshot().seats : [];
+      state.seats = !savedStudentsJson ? deepClone(state.published.seats) : [];
     }
     ensureSeatsMatchLayout(savedSeats);
-    loadPublished();
 
     const history = safeParse(savedHistoryJson, []);
     state.history = Array.isArray(history) ? history : [];
@@ -970,8 +1226,10 @@
         btn.addEventListener("click", () => {
           state.selectedGrade = g;
           state.selectedClass = c;
+          clearCurrentAbsences();
           loadData();
           render();
+          refreshViews();
         });
         block.appendChild(btn);
       }
@@ -985,6 +1243,17 @@
     document.body.dataset.mode = editing ? "editor" : "shared";
     el.classTitle.textContent = classLabel();
     el.viewSwitch.classList.toggle("hidden", sharedOnly);
+    el.roleBadge.classList.toggle("hidden", !editing);
+    el.btnLogout.classList.toggle("hidden", !editing);
+    el.roleBadge.textContent = state.role === "admin" ? "管理者" : "一般教員";
+    el.btnSharedDesk.classList.toggle("hidden", editing);
+    el.btnSharedDesk.textContent = state.deskAbove ? "教卓を下に" : "教卓を上に";
+    el.btnSharedDesk.setAttribute("aria-pressed", String(state.deskAbove));
+    el.absenceArchive.classList.toggle("hidden", !editing || state.role !== "admin");
+    el.archiveFrom.max = state.schoolDay;
+    el.archiveTo.max = state.schoolDay;
+    if (!el.archiveFrom.value) el.archiveFrom.value = state.schoolDay;
+    if (!el.archiveTo.value) el.archiveTo.value = state.schoolDay;
     el.btnViewSeating.classList.toggle("blue", !editing);
     el.btnViewSeating.classList.toggle("gray", editing);
     el.btnViewSeating.setAttribute("aria-pressed", String(!editing));
@@ -1000,7 +1269,7 @@
     el.publishedNote.textContent = editing
       ? "学生管理：座席や名簿の編集は、確定後に共用画面へ反映されます"
       : "共用画面：席は確定済み。変更できるのは欠席だけです";
-    if (editing) el.confirmStatus.textContent = draftChanged()
+    if (editing && !state.confirmingSeats) el.confirmStatus.textContent = draftChanged()
       ? "未確定の変更があります"
       : state.published.sample ? "仮の座席表で試せます" : "確定済み";
     el.lessonDate.dateTime = state.schoolDay;
@@ -1033,8 +1302,12 @@
     const studentMap = new Map(students.map((st) => [st.id, st]));
     el.seatingGrid.style.gridTemplateColumns = "repeat(" + layout.cols + ", minmax(var(--seat-min-width), 1fr))";
     el.seatingGrid.style.minWidth = "calc(" + layout.cols + " * var(--seat-min-width) + " + (layout.cols - 1) + " * 10px)";
-    el.seatingGrid.classList.toggle("rot180", state.rotate180);
-    el.seatingCard.classList.toggle("rot180", state.rotate180);
+    const rotate = editing ? state.rotate180 : true;
+    const deskAbove = !editing && state.deskAbove;
+    el.seatingGrid.classList.toggle("rot180", rotate);
+    el.seatingCard.classList.toggle("rot180", rotate);
+    el.seatingCard.classList.toggle("desk-above", deskAbove);
+    el.seatingGrid.classList.toggle("desk-above", deskAbove);
     el.seatingGrid.replaceChildren();
 
     for (const seat of seats) {
@@ -1093,7 +1366,7 @@
           button.textContent = absent ? "取消" : "欠席";
           button.setAttribute("aria-pressed", String(absent));
           button.setAttribute("aria-label", st.name + (absent ? "の欠席を取り消す" : "を欠席にする"));
-          button.disabled = gradeID === "番号未設定";
+          button.disabled = gradeID === "番号未設定" || !state.seatReady || !state.attendanceLoaded || state.checkingAbsence;
           button.addEventListener("click", () => toggleAbsence(st));
           card.appendChild(button);
         }
@@ -1151,7 +1424,7 @@
   }
 
   function renderStudents() {
-    el.studentsCount.textContent = `学生一覧 (${state.students.length}名)`;
+    el.studentsCount.textContent = "生徒名入力（" + state.students.length + "名）";
     el.studentsTbody.innerHTML = "";
 
     for (const st of state.students) {
@@ -1163,9 +1436,12 @@
       inputAtt.className = "cell-input cell-num";
       inputAtt.type = "number";
       inputAtt.value = (st.attendanceNumber ?? "");
+      inputAtt.setAttribute("aria-label", studentCode(st) + " 出席番号");
       inputAtt.addEventListener("change", () => {
         const n = parseInt(inputAtt.value, 10);
         updateStudent(st.id, "attendanceNumber", Number.isNaN(n) ? null : n);
+        renderTop();
+        renderSeating();
       });
       tdAtt.appendChild(inputAtt);
 
@@ -1174,6 +1450,9 @@
       inputName.className = "cell-input";
       inputName.type = "text";
       inputName.value = (st.name ?? "");
+      inputName.maxLength = 100;
+      inputName.setAttribute("aria-label", studentCode(st) + " 名前");
+      inputName.addEventListener("change", () => { renderTop(); renderSeating(); });
       inputName.addEventListener("input", () => updateStudent(st.id, "name", inputName.value));
       tdName.appendChild(inputName);
 
@@ -1297,7 +1576,19 @@
 
   // ===== Events =====
   el.btnViewSeating.addEventListener("click", () => setView("seating"));
-  el.btnViewStudents.addEventListener("click", () => setView("students"));
+  el.btnViewStudents.addEventListener("click", openEditor);
+  el.roleForm.addEventListener("submit", loginEditor);
+  el.btnCloseRole.addEventListener("click", () => el.roleDialog.close());
+  el.roleDialog.addEventListener("close", () => { el.rolePassword.value = ""; });
+  el.btnLogout.addEventListener("click", logoutEditor);
+  el.archiveForm.addEventListener("submit", downloadAbsence);
+  el.btnSharedDesk.addEventListener("click", () => {
+    if (isEditor()) return;
+    state.deskAbove = !state.deskAbove;
+    storage.setItem("shared-desk", state.deskAbove ? "top" : "bottom");
+    renderTop();
+    renderSeating();
+  });
   el.btnConfirmSeats.addEventListener("click", confirmSeats);
   el.btnCopyAbsences.addEventListener("click", copyAbsences);
   el.lessonPeriod.addEventListener("change", () => {
@@ -1305,9 +1596,12 @@
     refreshSchoolDay();
     state.period = period;
     storage.setItem(`period-${state.schoolDay}`, String(state.period));
-    el.absenceNotice.textContent = "";
+    clearCurrentAbsences();
     renderTop();
-    if (!isEditor()) renderSeating();
+    if (!isEditor()) {
+      renderSeating();
+      void syncAttendance();
+    }
   });
 
   el.btnAutoArrange.addEventListener("click", autoArrange);
@@ -1417,14 +1711,11 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") checkDateRollover();
   });
-  window.addEventListener("storage", (event) => {
-    if (isEditor()) return;
-    if (event.key === STORAGE_PREFIX + `published-${classKey()}`) {
-      loadPublished();
-      renderTop();
-      renderSeating();
-    } else if (event.key?.startsWith(STORAGE_PREFIX + attendancePrefix())) {
-      renderSeating();
-    }
+  refreshViews();
+  window.setInterval(() => {
+    if (!document.hidden && !isEditor() && !state.checkingAbsence) refreshViews();
+  }, 15000);
+  window.addEventListener("focus", () => {
+    if (!isEditor() && !state.checkingAbsence) refreshViews();
   });
 })();
