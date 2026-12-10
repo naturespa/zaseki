@@ -66,6 +66,17 @@
               <button id="btnSharedDesk" class="btn outline desk-toggle" type="button" aria-pressed="false">教卓を上に</button>
               <p id="backendStatus" class="backend-status" role="status"></p>
             </div>
+            <section id="attendanceReview" class="review-panel" aria-labelledby="reviewTitle">
+              <div class="review-top">
+                <div>
+                  <h3 id="reviewTitle">今日の確認状況</h3>
+                  <p id="reviewCurrent" role="status" aria-live="polite">読み込み中…</p>
+                </div>
+                <button id="btnReviewConfirm" class="btn blue" type="button" disabled>この校時を確認済みに</button>
+              </div>
+              <label class="review-filter"><input id="reviewOnlyPending" type="checkbox"> 未確認の校時だけ表示</label>
+              <div id="reviewPeriods" class="review-periods" aria-label="1〜7時間目の確認状況"></div>
+            </section>
             <div id="editorStatus" class="editor-status hidden">
               <span id="confirmStatus" role="status" aria-live="polite"></span>
               <button id="btnConfirmSeats" class="btn blue" type="button">座席を確定</button>
@@ -127,6 +138,16 @@
               <button type="submit" id="btnArchiveCsv" class="btn blue">欠席CSVをダウンロード</button>
             </form>
             <p id="archiveNotice" role="status" class="archive-notice"></p>
+            <details class="teams-settings">
+              <summary>Teamsの貼り付け先を設定</summary>
+              <form id="teamsTargetForm">
+                <label for="teamsTargetInput">「学校指定の欠席連絡チャネル」のチャネルへのリンク</label>
+                <input id="teamsTargetInput" type="url" inputmode="url" placeholder="https://teams.microsoft.com/l/channel/…" maxlength="1900" required>
+                <button id="btnSaveTeamsTarget" class="btn blue" type="submit">リンクを保存</button>
+              </form>
+              <p>Teamsのチャネル名の「…」からリンクをコピーして貼り付けてください。</p>
+              <p id="teamsTargetNotice" role="status"></p>
+            </details>
           </section>
 
           <!-- Seating view -->
@@ -186,7 +207,12 @@
                       <h3>欠席一覧 <span id="absenceCount">0名</span></h3>
                       <p id="absenceContext"></p>
                     </div>
-                    <button id="btnCopyAbsences" class="btn blue" type="button" disabled>Teams用にコピー</button>
+                    <button id="btnCopyAbsences" class="btn blue" type="button" disabled>コピーしてTeamsを開く</button>
+                    <div class="teams-target">
+                      <strong>貼り付け先：学校指定の欠席連絡チャネル</strong>
+                      <a id="teamsTargetLink" href="https://teams.microsoft.com/" target="_blank" rel="noopener noreferrer">Teamsを開く</a>
+                      <p id="teamsTargetHint">チャネルへの直行リンクは未設定です。</p>
+                    </div>
                   </div>
                   <p id="absenceEmpty" class="empty-note">欠席登録はありません。座席の「欠席」を押すと追加されます。</p>
                   <ul id="absenceList" class="absence-list" aria-label="欠席した生徒"></ul>
