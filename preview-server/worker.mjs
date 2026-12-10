@@ -4,7 +4,7 @@ const DAY = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "nu
 const CLASSES = { 1: 7, 2: 7, 3: 8 };
 const SESSION = "zaseki_preview_role";
 const SESSION_AGE = 8 * 3600;
-const ROUND_COUNT = 310000;
+const ROUND_COUNT = 100000; // Hosted Web Crypto limit; secret pepper is separate from the salt.
 const reDay = /^\d{4}-\d{2}-\d{2}$/;
 const PUBLIC_HEADERS = {
   "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'",
@@ -148,19 +148,21 @@ function compareHex(a,b) {
   for(let i=0;i<a.length;i++) delta|=a.charCodeAt(i)^b.charCodeAt(i);
   return delta===0;
 }
-async function verifier(pw,salt) {
-  const key=await crypto.subtle.importKey("raw",enc.encode(pw),"PBKDF2",false,["deriveBits"]);
+async function verifier(pw,salt,pepper) {
+  const hmac=await crypto.subtle.importKey("raw",bytes(pepper),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const prepared=await crypto.subtle.sign("HMAC",hmac,enc.encode(pw));
+  const key=await crypto.subtle.importKey("raw",prepared,"PBKDF2",false,["deriveBits"]);
   return hex(await crypto.subtle.deriveBits({name:"PBKDF2",salt:bytes(salt),iterations:ROUND_COUNT,hash:"SHA-256"},key,256));
 }
 async function login(req, env) {
   const {password}=await readJSON(req,1024);
   if(typeof password!=="string"||password.length===0||password.length>120) fail(400,"パスワードを入力してください。");
-  if(!/^[0-9a-f]{32}$/.test(env.SEAT_PASSWORD_SALT||"")||!env.SEAT_TEACHER_VERIFIER||!env.SEAT_ADMIN_VERIFIER) fail(503,"ログイン設定が未完了です。");
+  if(!/^[0-9a-f]{32}$/.test(env.SEAT_PASSWORD_SALT||"")||!/^[0-9a-f]{64}$/.test(env.SEAT_PASSWORD_PEPPER||"")||!env.SEAT_TEACHER_VERIFIER||!env.SEAT_ADMIN_VERIFIER) fail(503,"ログイン設定が未完了です。");
   const db=env.DB;
   const actor=await digest(subject(req)), bucket=Math.floor(nowS()/300);
   const count=await db.prepare("INSERT INTO login_limits(actor, bucket, tries) VALUES(?, ?, 1) ON CONFLICT(actor, bucket) DO UPDATE SET tries=tries+1 RETURNING tries").bind(actor,bucket).first();
   if(count.tries>10) fail(429,"試行回数が上限に達しました。少し時間を置いて再度お試しください。");
-  const actual=await verifier(password,env.SEAT_PASSWORD_SALT);
+  const actual=await verifier(password,env.SEAT_PASSWORD_SALT,env.SEAT_PASSWORD_PEPPER);
   const admin=compareHex(actual,env.SEAT_ADMIN_VERIFIER);
   const teacher=compareHex(actual,env.SEAT_TEACHER_VERIFIER);
   if(!admin&&!teacher) fail(401,"パスワードが一致しません。");
