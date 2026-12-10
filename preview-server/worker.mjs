@@ -187,31 +187,84 @@ function todayFrom(p) {
   if(p!==today) fail(409,"日付が切り替わりました。表示を更新してから操作してください。");
   return today;
 }
+function attendanceScope(values) {
+  const {grade,group,period}=values;
+  classKey(grade,group);
+  periodField(period);
+  return [todayFrom(values.date),grade,group,period];
+}
 async function readAbsence(db, u) {
   const grade=nField(u.searchParams.get("grade"),"年次"), group=nField(u.searchParams.get("group"),"組");
   classKey(grade,group);
-  const p=periodField(nField(u.searchParams.get("period"),"校時"));
+  const period=periodField(nField(u.searchParams.get("period"),"校時"));
   const date=jst();
-  const data=await db.prepare("SELECT student_code AS code, name FROM absence_log WHERE school_date=? AND grade=? AND class_group=? AND period=? ORDER BY student_code").bind(date,grade,group,p).all();
-  return json({date,absences:data.results||[]});
+  const [current,counts,confirmed]=await db.batch([
+    db.prepare("SELECT student_code AS code, name FROM absence_log WHERE school_date=? AND grade=? AND class_group=? AND period=? ORDER BY student_code").bind(date,grade,group,period),
+    db.prepare("SELECT period, COUNT(*) AS count FROM absence_log WHERE school_date=? AND grade=? AND class_group=? GROUP BY period").bind(date,grade,group),
+    db.prepare("SELECT period, confirmed_at AS confirmedAt FROM attendance_checks WHERE school_date=? AND grade=? AND class_group=?").bind(date,grade,group),
+  ]);
+  const c=new Map((counts.results||[]).map(r=>[r.period,r.count]));
+  const t=new Map((confirmed.results||[]).map(r=>[r.period,r.confirmedAt]));
+  const summary=Array.from({length:7},(_,i)=>({period:i+1,count:c.get(i+1)||0,confirmedAt:t.get(i+1)||null}));
+  return json({date,absences:current.results||[],summary});
 }
 async function setAbsence(db,req) {
   const body=await readJSON(req,2048);
-  const {grade,group,period,absent,code}=body;
-  classKey(grade,group); periodField(period);
+  const {grade,group,absent,code}=body;
+  const scope=attendanceScope(body);
   if(typeof absent!=="boolean"||typeof code!=="string"||!/^\d{4}$/.test(code)||codeOf(Number(code),grade,group)!==code) fail(400,"生徒番号を確認してください。");
-  const date=todayFrom(body.date);
+  const presence=absent?"NOT EXISTS":"EXISTS";
+  const invalidate=db.prepare("DELETE FROM attendance_checks WHERE school_date=? AND grade=? AND class_group=? AND period=? AND "+presence+" (SELECT 1 FROM absence_log WHERE school_date=? AND grade=? AND class_group=? AND period=? AND student_code=?)").bind(...scope,...scope,code);
   if(!absent) {
-    await db.prepare("DELETE FROM absence_log WHERE school_date=? AND grade=? AND class_group=? AND period=? AND student_code=?").bind(date,grade,group,period,code).run();
-    return json({absent:false,date});
+    await db.batch([invalidate,db.prepare("DELETE FROM absence_log WHERE school_date=? AND grade=? AND class_group=? AND period=? AND student_code=?").bind(...scope,code)]);
+    return json({absent:false,date:scope[0]});
   }
   const published=await readSnapshot(db,grade,group);
   const placed=new Set(published.seats.map(s=>s.studentId));
   const student=published.students.find(s=>placed.has(s.id)&&codeOf(s.attendanceNumber,grade,group)===code);
   if(!student) fail(409,"その生徒は現在の確定座席にいません。画面を更新してください。");
-  await db.prepare("INSERT INTO absence_log(school_date, grade, class_group, period, student_code, name, changed_at) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(school_date, grade, class_group, period, student_code) DO UPDATE SET name=excluded.name, changed_at=excluded.changed_at")
-    .bind(date,grade,group,period,code,student.name,new Date().toISOString()).run();
-  return json({absent:true,date});
+  await db.batch([invalidate,db.prepare("INSERT INTO absence_log(school_date, grade, class_group, period, student_code, name, changed_at) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(school_date, grade, class_group, period, student_code) DO UPDATE SET name=excluded.name, changed_at=excluded.changed_at").bind(...scope,code,student.name,new Date().toISOString())]);
+  return json({absent:true,date:scope[0]});
+}
+async function setReview(db,req) {
+  const body=await readJSON(req,2048);
+  const scope=attendanceScope(body);
+  if(typeof body.confirmed!=="boolean") fail(400,"確認状態を指定してください。");
+  if(!body.confirmed) {
+    await db.prepare("DELETE FROM attendance_checks WHERE school_date=? AND grade=? AND class_group=? AND period=?").bind(...scope).run();
+    return json({confirmedAt:null});
+  }
+  const time=new Date().toISOString();
+  await db.prepare("INSERT INTO attendance_checks (school_date,grade,class_group,period,confirmed_at) VALUES(?,?,?,?,?) ON CONFLICT(school_date,grade,class_group,period) DO UPDATE SET confirmed_at=excluded.confirmed_at").bind(...scope,time).run();
+  return json({confirmedAt:time});
+}
+function validChannelUrl(raw) {
+  if(typeof raw!=="string"||raw.length>1900) return null;
+  let url;
+  try { url=new URL(raw.trim()); } catch { return null; }
+  if(url.protocol!=="https:" || !["teams.microsoft.com","teams.cloud.microsoft"].includes(url.hostname) || url.username || url.password || url.port) return null;
+  const bits=url.pathname.split("/");
+  let id;
+  try { id=decodeURIComponent(bits[3]||""); } catch { return null; }
+  if(bits[1]!=="l"||bits[2]!=="channel"||!/^19:[^/?#\s]+@thread\.(tacv2|skype)$/i.test(id)) return null;
+  url.hash="";
+  // Keep the tenant and team routing values, not arbitrary outbound URL parameters.
+  for(const key of [...url.searchParams.keys()]) {
+    if(!["groupId","tenantId","ngc","allowXTenantAccess"].includes(key)) url.searchParams.delete(key);
+  }
+  return url.href;
+}
+async function getTeamsTarget(db) {
+  const row=await db.prepare("SELECT setting_value FROM preview_settings WHERE setting_key='teams_channel'").first();
+  return json({url:validChannelUrl(row?.setting_value)});
+}
+async function setTeamsTarget(req,db) {
+  await requireRole(req,db,true);
+  const data=await readJSON(req,6144);
+  const channel=validChannelUrl(data.url);
+  if(!channel) fail(400,"Teamsのチャネルの「リンクをコピー」で取得したリンクを入力してください。");
+  await db.prepare("INSERT INTO preview_settings(setting_key,setting_value) VALUES('teams_channel',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value").bind(channel).run();
+  return json({url:channel});
 }
 async function exportCsv(req,db,u) {
   await requireRole(req,db,true);
@@ -249,6 +302,9 @@ async function api(req,env,u) {
   }
   if(method==="GET"&&path==="/api/absence") return readAbsence(db,u);
   if(method==="PUT"&&path==="/api/absence") return setAbsence(db,req);
+  if(method==="PUT"&&path==="/api/attendance-check") return setReview(db,req);
+  if(method==="GET"&&path==="/api/teams-target") return getTeamsTarget(db);
+  if(method==="PUT"&&path==="/api/teams-target") return setTeamsTarget(req,db);
   if(method==="GET"&&path==="/api/absence.csv") return exportCsv(req,db,u);
   return json({error:"この操作は利用できません。"},404);
 }
