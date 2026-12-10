@@ -640,3 +640,28 @@ body[data-mode="editor"] .seating-grid { --seat-min-width: 4.15rem; }
 @media (max-width:900px) {
   body[data-mode="editor"] #viewSeating .grid-3col { grid-template-columns: minmax(0,1fr); }
 }
+
+/* Attendance review and the explicit Teams destination. */
+.review-panel { margin-top: .9rem; border: 1px solid #d8e3f3; background: #f7faff; border-radius: .65rem; padding: .8rem; }
+.review-top { display: flex; gap: .75rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.review-top h3 { font-size: 1rem; margin: 0 0 .25rem; }
+.review-top p { margin: 0; font-size: .875rem; color: #334155; }
+.review-filter { margin: .6rem 0 .45rem; display: inline-flex; gap: .35rem; align-items: center; font-size: .87rem; }
+.review-periods { display: flex; flex-wrap: wrap; gap: .4rem; }
+.review-chip { min-width: 4.85rem; padding: .32rem .44rem; border: 1px solid #b8c9de; border-radius: .45rem; background: #fff; color: #23354b; display: grid; gap: .1rem; justify-items: start; font: inherit; cursor: pointer; }
+.review-chip b { font-size: .81rem; }
+.review-chip span { font-size: .8rem; color: #334155; }
+.review-chip.reviewed { background: #e8f8ef; border-color: #94c9a7; }
+.review-chip.reviewed span { color: #14532d; }
+.review-chip[aria-pressed="true"] { outline: 2px solid #2563eb; outline-offset: -1px; }
+.review-none { margin: 0; padding: .35rem 0; color: #475569; font-size: .86rem; }
+#btnReviewConfirm:disabled { background: #e2e8f0; color: #475569; cursor: default; }
+.teams-target { border-top: 1px solid #dbe5f3; padding-top: .55rem; font-size: .88rem; line-height: 1.5; }
+.teams-target strong, .teams-target a { display: block; }
+.teams-target a { margin-top: .35rem; color: #1d4ed8; text-decoration: underline; }
+.teams-target p { color: #475569; }
+.teams-settings { padding-top: .55rem; border-top: 1px solid #e2e8f0; }
+.teams-settings summary { font-weight: 700; cursor: pointer; }
+.teams-settings form { margin: .6rem 0 .35rem; display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.teams-settings form label { flex: 1 0 100%; }
+.teams-settings input { flex: 1 1 20rem; border: 1px solid #a9bdd6; border-radius: .35rem; padding: .44rem; font-size: .9rem; }
